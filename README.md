@@ -81,7 +81,9 @@ Target: **Ubuntu Server 20.04 or newer**. Installs the app as a systemd user ser
 
 The installer installs Node.js 24 LTS (from NodeSource) if needed, enables pnpm through corepack, installs dependencies from the lockfile, builds the app, and enables a user systemd service so it starts on boot. Use `systemctl --user status homeorganizer` to check status and `journalctl --user -u homeorganizer -f` for logs.
 
-To update after pulling new code, run the installer again (it rebuilds and restarts the service).
+If an older Node.js comes first on your `PATH` (for example from nvm), the installer leaves it alone and uses NodeSource's `/usr/bin/node` for the build and the service; it prints a note when it does this.
+
+To update after pulling new code, run the installer again (it rebuilds and restarts the service). Check that it ends with "Installation complete." and that `systemctl --user status homeorganizer` shows a fresh start time.
 
 ### Raspberry Pi display (kiosk)
 
