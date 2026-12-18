@@ -2,9 +2,12 @@
 
 # Family Calendar Display Board - Installation Script for Ubuntu Server
 # Target: Ubuntu Server 20.04 or newer (headless; no display/Chromium)
-# Installs Node.js 18, builds the app, and adds a systemd user service to run on boot.
+# Installs Node.js 24 LTS, builds the app, and adds a systemd user service to run on boot.
+# The Raspberry Pi display only opens this server's URL; see deploy/install.sh.
 
 set -e
+
+REQUIRED_NODE_MAJOR=24
 
 # Run from project root (script lives in deploy/)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -13,12 +16,10 @@ cd "$PROJECT_DIR"
 
 echo "Installing Family Calendar Display Board (Ubuntu Server)..."
 
-# Require Ubuntu 20.04+ (Node 18 needs glibc >= 2.28; 20.04 has it)
 if [ -f /etc/os-release ]; then
   . /etc/os-release
   if [ "$ID" != "ubuntu" ]; then
     echo "This script is for Ubuntu. Detected: $ID"
-    echo "For Debian / Raspberry Pi OS use: ./deploy/install.sh"
     exit 1
   fi
   # Parse major version (e.g. 22.04 -> 22, 20.04 -> 20)
@@ -29,36 +30,32 @@ if [ -f /etc/os-release ]; then
   fi
 fi
 
-# Install Node.js 18 if missing
-if ! command -v node &> /dev/null; then
-  echo "Node.js not found. Installing Node.js 18..."
+node_major() {
+  node -v | cut -d'v' -f2 | cut -d'.' -f1
+}
+
+# Install Node.js 24 LTS if missing or too old
+if ! command -v node &> /dev/null || [ "$(node_major)" -lt "$REQUIRED_NODE_MAJOR" ]; then
+  echo "Installing Node.js $REQUIRED_NODE_MAJOR LTS..."
   sudo apt-get update
-  curl -fsSL https://deb.nodesource.com/setup_18.x | sudo -E bash -
+  curl -fsSL "https://deb.nodesource.com/setup_${REQUIRED_NODE_MAJOR}.x" | sudo -E bash -
   sudo apt-get install -y nodejs
 fi
 
-NODE_VERSION=$(node -v | cut -d'v' -f2 | cut -d'.' -f1)
-if [ "$NODE_VERSION" -lt 18 ]; then
-  echo "Node.js 18+ required. Current: $(node -v). Install from https://deb.nodesource.com/setup_18.x"
+if [ "$(node_major)" -lt "$REQUIRED_NODE_MAJOR" ]; then
+  echo "Node.js $REQUIRED_NODE_MAJOR+ required. Current: $(node -v)"
   exit 1
 fi
 echo "Node.js version: $(node -v)"
 
-# pnpm
-if ! command -v pnpm &> /dev/null; then
-  echo "Installing pnpm..."
-  if command -v corepack &> /dev/null; then
-    corepack enable
-    corepack prepare pnpm@latest --activate
-  else
-    npm install -g pnpm@latest
-  fi
-fi
+# pnpm: corepack (bundled with Node 24) installs the version pinned in package.json's
+# "packageManager" field, so every machine uses the same pnpm.
+sudo corepack enable pnpm
 echo "pnpm version: $(pnpm -v)"
 
 # Dependencies and build
 echo "Installing dependencies and building..."
-pnpm install
+pnpm install --frozen-lockfile
 pnpm run build
 
 # systemd user service (runs on boot, restarts on failure)
@@ -80,7 +77,7 @@ ExecStart=$NODE_PATH server/index.js
 Restart=on-failure
 RestartSec=5
 Environment=PORT=3000
-# Optional: NODE_ENV=production
+Environment=NODE_ENV=production
 
 [Install]
 WantedBy=default.target
@@ -89,7 +86,7 @@ EOF
 echo "Created $SERVICE_FILE"
 systemctl --user daemon-reload
 systemctl --user enable homeorganizer.service
-systemctl --user start homeorganizer.service
+systemctl --user restart homeorganizer.service
 
 # So the user service runs at boot without being logged in (optional but recommended on headless)
 if ! loginctl show-user "$USER" 2>/dev/null | grep -q 'Linger=yes'; then

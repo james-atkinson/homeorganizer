@@ -35,3 +35,6 @@ credentials.json
 data/*.sqlite
 data/*.sqlite-shm
 data/*.sqlite-wal
+
+# Pi kiosk: server URL written by deploy/install.sh
+deploy/display-url

@@ -11,6 +11,8 @@ Target runtime includes Chromium `72.0.3626.121` (Raspberry Pi kiosk). Keep styl
 
 Pi runs the **Vite production bundle** (`pnpm run build`), not the dev server. CSS minification can rewrite valid source into unsupported output. After layout or decoration changes, inspect `dist/assets/*.css` for properties Chromium 72 does not support — do not assume dev-server behavior matches Pi.
 
+Since the Vite 8 upgrade, `vite.config.js` sets `build.target` and `build.cssTarget` to `chrome72`, so the Lightning CSS minifier no longer collapses offsets into `inset`, and `@vitejs/plugin-legacy` (`modernPolyfills`) adds polyfills for runtime APIs newer than Chrome 72. Keep the patterns below anyway: they are what is verified on the Pi, and features with no fallback (flexbox `gap`) are still on you.
+
 ## CSS: avoid or replace
 
 - **Flexbox `gap`, `row-gap`, `column-gap`** — not supported. Use margin-based sibling spacing instead (for example, `> * + *`).

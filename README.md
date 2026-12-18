@@ -1,6 +1,6 @@
 # Family Calendar Display Board
 
-A Vue 3 application for a Raspberry Pi kitchen display board featuring calendar, weather, configurable RSS news feeds, and rotating public-source background images. This is a non-interactive display - all content updates automatically with no user interaction required.
+A Vue 3 application for a kitchen display board featuring calendar, weather, configurable RSS news feeds, and rotating background images. The app runs on a server; a Raspberry Pi shows it full screen in Chromium. This is a non-interactive display - all content updates automatically with no user interaction required.
 
 ## Features
 
@@ -9,44 +9,50 @@ A Vue 3 application for a Raspberry Pi kitchen display board featuring calendar,
 - **Upcoming Events List**: Shows all events up to 15 days out
 - **Weather Widget**: Current weather and 5-day forecast from OpenWeatherMap
 - **News Headlines**: Rotating headlines from configurable RSS feeds
-- **Rotating Background**: Public-source images from Openverse and optional keyed providers
+- **Rotating Background**: Space images from ESA/Hubble and ESA/Webb, plus optional Pexels, Pixabay and Unsplash
 - **Network Status**: Internet/local network health, speed trends, and 24-hour uptime summary
 - **1080p Optimized**: Designed specifically for 1920x1080 displays
 
 ## Prerequisites
 
-- Node.js 18+ installed
-- pnpm installed using one of these methods:
-  - **Recommended**: Use corepack (comes with Node.js 16.10+): `corepack enable` then `corepack prepare pnpm@latest --activate`
-  - Alternative: Standalone installer: `curl -fsSL https://get.pnpm.io/install.sh | sh -`
-  - Alternative: npm: `npm install -g pnpm@latest` (may require fixing npm cache permissions first)
+- Node.js 24 LTS (see `.nvmrc`; `nvm use` picks it up)
+- pnpm, at the version pinned in `package.json`'s `packageManager` field. With Node 24, `corepack enable pnpm` installs it automatically.
 - OpenWeatherMap API key (free tier available at [openweathermap.org](https://openweathermap.org/api))
 - Google Calendar .ics file URL (public or private share link)
 
 ## Architecture
 
-The application consists of two parts:
-- **Backend API Server** (Express.js): Runs on port 3000, provides proxy endpoints for RSS feeds, Openverse image search, and Calendar to avoid CORS issues
-- **Frontend** (Vue 3 + Vite): The display interface that calls the backend API endpoints
+- **Backend API Server** (Express 5, Node 24): Runs on port 3000, serves the built frontend, and provides proxy endpoints for RSS feeds, image providers, weather and the calendar so API keys and the private calendar URL stay on the server
+- **Frontend** (Vue 3 + Vite 8): The display interface that calls the backend API endpoints
+- **Display** (Raspberry Pi, Chromium 72): Opens the server's URL in kiosk mode. Nothing else runs on the Pi.
+
+### Chromium 72 compatibility
+
+The Pi's browser is Chromium 72, so the production build targets it directly (`build.target` / `build.cssTarget` in `vite.config.js`), and `@vitejs/plugin-legacy` adds polyfills for newer JavaScript APIs that dependencies use (for example `Object.fromEntries`). CSS that Chromium 72 cannot handle at all, such as flexbox `gap`, still has to be avoided in source; see `.cursor/rules/chromium72-compatibility.mdc`.
 
 ## Installation
 
 ### Development Setup
 
 1. Clone or download this repository
-2. Install dependencies:
+2. Use Node 24 and enable pnpm:
+   ```bash
+   nvm use
+   corepack enable pnpm
+   ```
+3. Install dependencies:
    ```bash
    pnpm install
    ```
-3. Configure your settings in `config.json` at the project root (see Configuration section). The file is not served to the web; the app receives a sanitized config from `/api/config`.
-4. Start the development servers (both backend API and frontend):
+4. Configure your settings in `config.json` at the project root (see Configuration section). The file is not served to the web; the app receives a sanitized config from `/api/config`.
+5. Start the development servers (both backend API and frontend):
    ```bash
    pnpm run dev
    ```
    This starts:
    - Backend API server on `http://localhost:3000`
    - Frontend dev server on `http://localhost:5173`
-5. Open `http://localhost:5173` in your browser (the frontend will proxy API calls to the backend)
+6. Open `http://localhost:5173` in your browser (the frontend will proxy API calls to the backend)
 
 ### Production Build
 
@@ -60,24 +66,9 @@ The application consists of two parts:
    ```
    This starts the Express server on `http://localhost:3000` which serves both the API and the built frontend.
 
-### Raspberry Pi / Debian Deployment
+### Ubuntu Server (runs the app)
 
-Target: **Debian** or **Raspberry Pi OS** (e.g. armv7l). **Raspberry Pi OS Buster (Debian 10) or newer is required** — Node.js 18 needs glibc ≥ 2.28; Stretch (Debian 9) has 2.24 and cannot run Node 18. If you're on Stretch, [upgrade your Raspberry Pi OS](https://www.raspberrypi.com/documentation/computers/os.html#upgrading) before running the installer.
-
-1. Copy the project to the Pi
-2. Install Chromium if needed: `sudo apt install chromium-browser`
-3. Run the installation script from the project root:
-   ```bash
-   ./deploy/install.sh
-   ```
-4. Create `config.json` at the project root with your API keys and calendar URL (see Configuration section)
-5. Reboot (or run `./deploy/launch-display.sh` to start manually)
-
-The application will autostart in fullscreen kiosk mode on login. The launcher uses `chromium-browser` (Raspberry Pi OS) or `chromium` (Debian) if available.
-
-### Ubuntu Server (headless)
-
-Target: **Ubuntu Server 20.04 or newer**. Installs the app as a systemd user service (no display; access via browser from another device).
+Target: **Ubuntu Server 20.04 or newer**. Installs the app as a systemd user service.
 
 1. Copy or clone the project to the server
 2. From the project root, run:
@@ -88,11 +79,27 @@ Target: **Ubuntu Server 20.04 or newer**. Installs the app as a systemd user ser
 3. Create `config.json` at the project root (see Configuration section)
 4. Open `http://<server-hostname-or-IP>:3000` in a browser
 
-The installer installs Node.js 18, builds the app, and enables a user systemd service so it starts on boot. Use `systemctl --user status homeorganizer` to check status and `journalctl --user -u homeorganizer -f` for logs.
+The installer installs Node.js 24 LTS (from NodeSource) if needed, enables pnpm through corepack, installs dependencies from the lockfile, builds the app, and enables a user systemd service so it starts on boot. Use `systemctl --user status homeorganizer` to check status and `journalctl --user -u homeorganizer -f` for logs.
+
+To update after pulling new code, run the installer again (it rebuilds and restarts the service).
+
+### Raspberry Pi display (kiosk)
+
+The Pi only runs Chromium; it does not need Node.js or a copy of the built app.
+
+1. Copy the `deploy/` folder (or the whole project) to the Pi
+2. Install Chromium and curl if needed: `sudo apt install chromium-browser curl`
+3. Run the setup script with your server's URL:
+   ```bash
+   ./deploy/install.sh http://<server-hostname-or-IP>:3000/
+   ```
+4. Reboot (or run `./deploy/launch-display.sh` to start manually)
+
+Chromium opens the URL in full-screen kiosk mode on login. The URL is saved in `deploy/display-url`; edit it to point at a different server. The launcher uses `chromium-browser` (Raspberry Pi OS) or `chromium` (Debian), whichever is installed.
 
 ## Configuration
 
-Create or edit `config.json` at the **project root** (not in `public/`). The server reads this file and never serves it directly; the web interface receives a sanitized copy from `/api/config` (API keys and private calendar URLs are omitted). Both `config.json` and `public/config.json` are in `.gitignore` so secrets are not committed.
+Create or edit `config.json` at the **project root**. Never put it in `public/`: Vite serves and copies everything in that folder, so the file would be readable by anyone on your network. The server reads `config.json` and never serves it directly; the web interface receives a sanitized copy from `/api/config` (API keys and private calendar URLs are omitted). `config.json` is in `.gitignore` so secrets are not committed.
 
 ### Calendar
 
@@ -187,7 +194,7 @@ Recommended Canadian sources include CBC Canada/World/local feeds, CTV top stori
 {
   "wallpaper": {
     "enabled": true,
-    "providers": ["openverse", "nasa", "pexels", "pixabay", "unsplash"],
+    "providers": ["pexels", "pixabay", "unsplash", "esa"],
     "queries": [
       "landscape",
       "scenic landscape",
@@ -259,7 +266,7 @@ Recommended Canadian sources include CBC Canada/World/local feeds, CTV top stori
 }
 ```
 
-- `providers`: Image providers to use. `openverse` and `nasa` work without a key; `pexels`, `pixabay`, and `unsplash` require server-side API keys.
+- `providers`: Image providers to use. `esa` works without a key; `pexels`, `pixabay`, and `unsplash` require server-side API keys and are skipped when their key is missing.
 - `queries`: Broad image search terms. Keep these varied for a wide background mix.
 - `selectionType`: `random` shuffles the pool. `highest` is retained for compatibility but most non-Reddit sources do not provide scores.
 - `rotationInterval`: How often to rotate background image (milliseconds, default 30 minutes)
@@ -267,11 +274,10 @@ Recommended Canadian sources include CBC Canada/World/local feeds, CTV top stori
 
 Image provider notes:
 
-- **Openverse**: No API key required. Searches Creative Commons/public-domain media and returns attribution metadata. Wikimedia is excluded from Openverse searches because its results were too inconsistent for background images.
-- **NASA**: No API key required. Searches the NASA Image and Video Library for image assets and uses larger asset URLs when available.
+- **ESA**: No API key required. Uses the ESA/Hubble and ESA/Webb image feeds (CC BY 4.0). These feeds have no text search, so queries only soft-filter the pool by keyword.
 - **Pexels**: Free API key required. Sign up at [pexels.com/api](https://www.pexels.com/api/), create an API key, then set `PEXELS_API_KEY` in `.env`.
 - **Pixabay**: Free API key required. Sign up at [pixabay.com/api/docs](https://pixabay.com/api/docs/), copy your API key, then set `PIXABAY_API_KEY` in `.env`.
-- **Unsplash**: Free access key required. Create an app at [unsplash.com/developers](https://unsplash.com/developers), copy the Access Key, then set `UNSPLASH_ACCESS_KEY` in `.env`. Unsplash demo apps have rate limits, so keep Openverse enabled as a fallback.
+- **Unsplash**: Free access key required. Create an app at [unsplash.com/developers](https://unsplash.com/developers), copy the Access Key, then set `UNSPLASH_ACCESS_KEY` in `.env`. Unsplash demo apps have rate limits, so keep ESA enabled as a fallback.
 
 Create `.env` at the project root (or copy `.env.example`) and fill in any provider keys you want to use:
 
@@ -281,7 +287,7 @@ PIXABAY_API_KEY=your_pixabay_key
 UNSPLASH_ACCESS_KEY=your_unsplash_access_key
 ```
 
-The server loads `.env` automatically before reading provider keys. Real environment variables still override `.env` values if both are set. Do not put image provider API keys in `public/config.json`; that file can be served to browsers. The dashboard shows returned credit text in the lower-right corner when available. Reddit sources were removed because Reddit blocks anonymous/scripted JSON requests with anti-bot and network-security protections.
+The server loads `.env` automatically before reading provider keys. Real environment variables still override `.env` values if both are set. Keep image provider API keys in `.env`, not in `config.json`. The dashboard shows returned credit text in the lower-right corner when available. Reddit sources were removed because Reddit blocks anonymous/scripted JSON requests with anti-bot and network-security protections.
 
 ### Network Status
 
@@ -324,6 +330,9 @@ The backend stores recent ping and speed-test history in `data/speedtests.sqlite
 
 ```
 homeorganizer/
+├── server/
+│   ├── index.js         # Express server and API routes
+│   └── lib/             # Server helpers (HTTP, forecast, ESA feed, network stats)
 ├── src/
 │   ├── components/      # Vue components
 │   ├── services/        # API service modules
@@ -339,13 +348,16 @@ homeorganizer/
 
 ### Available Scripts
 
-- `pnpm run dev` - Start development server
+- `pnpm run dev` - Start the API server and the Vite dev server
 - `pnpm run build` - Build for production
 - `pnpm run preview` - Preview production build
+- `pnpm test` - Run unit tests (Node's built-in test runner)
 
 ### Testing
 
-The application can be tested locally in any modern browser:
+`pnpm test` runs every `*.test.js` file under `src/` and `server/`.
+
+The application can also be checked locally in any modern browser:
 - Use browser fullscreen mode (F11) to simulate kiosk experience
 - Test at 100% zoom to verify 1080p layout
 - Use browser dev tools to debug API calls and component state
@@ -361,13 +373,7 @@ sudo sed -i 's|http://archive.raspbian.org/raspbian|http://legacy.raspbian.org/r
 sudo sed -i 's|http://mirrordirector.raspbian.org/raspbian|http://legacy.raspbian.org/raspbian|g' /etc/apt/sources.list
 ```
 
-Then run `sudo apt update`. If you have files in `/etc/apt/sources.list.d/` that reference `archive.raspbian.org` or `mirrordirector.raspbian.org` for Raspbian, change those to `http://legacy.raspbian.org/raspbian` as well.
-
-Then run `sudo apt update` again. **Recommendation:** plan an upgrade to a supported Raspberry Pi OS (e.g. Bookworm) when you can; Stretch no longer receives security updates.
-
-### `apt install nodejs` fails with "libc6 (>= 2.28) but 2.24 is to be installed"
-
-Your system is **Raspbian Stretch** (Debian 9). Node.js 18 requires glibc ≥ 2.28; Stretch only has 2.24, so Node 18 cannot be installed on Stretch. **You need to upgrade Raspberry Pi OS** to Buster (Debian 10) or newer, then run the installer again. See [Raspberry Pi OS upgrading](https://www.raspberrypi.com/documentation/computers/os.html#upgrading). There is no supported way to run Node 18 on Stretch.
+If you have files in `/etc/apt/sources.list.d/` that reference `archive.raspbian.org` or `mirrordirector.raspbian.org` for Raspbian, change those to `http://legacy.raspbian.org/raspbian` as well. Then run `sudo apt update` again. Stretch no longer receives security updates; since the Pi only runs Chromium, upgrading it is optional for this app.
 
 ### Calendar events not showing
 
@@ -384,7 +390,7 @@ Your system is **Raspbian Stretch** (Debian 9). Node.js 18 requires glibc ≥ 2.
 ### Wallpapers not loading
 
 - Verify network connectivity
-- Check whether Openverse is rate-limiting or unavailable
+- Check the server log for ESA feed errors (the feeds are retried once after a delay)
 - If using Pexels, Pixabay, or Unsplash, verify the matching environment variable is set on the server
 - Check browser console for errors
 
@@ -396,24 +402,16 @@ Your system is **Raspbian Stretch** (Debian 9). Node.js 18 requires glibc ≥ 2.
 - Verify the project path in the autostart file matches your install
 - Check system logs for errors
 
-### Server on Ubuntu, display on Pi (white page on Pi only)
+### White or blank page on the Pi only
 
-If the app works in Safari/Chrome on a laptop at `http://<ubuntu-ip>:3000/` but shows a white page in Chromium on the Pi:
+If the app works in a browser on a laptop at `http://<server-ip>:3000/` but shows a white page in Chromium on the Pi:
 
-1. **See what’s failing on the Pi** – Rebuild on Ubuntu (pull latest, run `pnpm run build`, restart the server) so the in-page error box is in the build. Open `http://<ubuntu-ip>:3000/` on the Pi again. If a dark box with an error appears, that message is the cause (e.g. unsupported JS = need older build target).
-2. **Use an older JS build target** – The project is built with `target: 'es2015'` so the bundle runs on older Chromium. On **Ubuntu** (where the server runs), run `pnpm run build` again, restart the server, then reload on the Pi.
-3. **Launch Chromium on the Pi with Pi-friendly flags** – On the Pi, open the Ubuntu URL with:  
-   `chromium-browser --disable-gpu --no-sandbox --disable-software-rasterizer --disable-dev-shm-usage http://<ubuntu-ip>:3000/`  
-   (or create a script/shortcut that runs this so the display always uses these flags).
-4. **Check Chromium version on the Pi** – Run `chromium-browser --version`. If it’s very old (e.g. &lt; 70), the in-page error box should show the exact JS error.
-
-### Chromium shows white or blank screen (Raspberry Pi)
-
-- **Error box on the page:** The app now shows a dark “load-error” box if the script fails or throws. Read that message (e.g. “Failed to load module script” = JS file not found; run `pnpm run build` on the Pi).
-- **“Build required” page:** If you see that instead of the app, the server has no `dist/` build. On the Pi run from the project directory: `pnpm run build`, then restart the server (or run `./deploy/launch-display.sh` again).
-- **Server log:** `cat /tmp/homeorganizer-server.log`. If it says “WARNING: dist/ has no index.html”, run `pnpm run build`.
-- **Other sites load fine:** Then the app (or its build) is the cause. From another device open `http://<pi-ip>:3000/` and check for the error box or “Build required”. If you see the app on another device but white on the Pi, try the Chromium flags in `launch-display.sh` (`--ignore-certificate-errors`, `--disable-gpu`) or set the Pi’s time: `sudo timedatectl set-ntp true`.
-- Run the launcher manually after boot: `./deploy/launch-display.sh` from the project directory.
+1. **Read the error box** – The page shows a dark "load-error" box if a script fails or throws. That message is usually the cause, e.g. a JavaScript feature Chromium 72 lacks.
+2. **Rebuild on the server** – Pull the latest code on the server, run `pnpm run build`, and restart the service (`systemctl --user restart homeorganizer`), then reload on the Pi.
+3. **Check the built output** – After changing dependencies or CSS, search `dist/assets/*.css` for `inset:` and flexbox `gap` (both unsupported on Chromium 72), and look for new JavaScript APIs newer than Chrome 72. `@vitejs/plugin-legacy` polyfills most APIs, but syntax and CSS it cannot fix.
+4. **"Build required" page** – The server has no `dist/` build. Run `pnpm run build` on the server and restart it.
+5. **Pi clock or certificates** – If other sites fail too, set the Pi's time (`sudo timedatectl set-ntp true`); the launcher already passes `--ignore-certificate-errors` and `--disable-gpu`.
+6. **Check Chromium's version** – `chromium-browser --version`. The build targets Chromium 72; anything older may need `build.target` lowered in `vite.config.js`.
 
 ## License
 

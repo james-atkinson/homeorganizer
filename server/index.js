@@ -1,17 +1,21 @@
 import express from 'express';
-import cors from 'cors';
-import axios from 'axios';
-import { readFileSync, existsSync, mkdirSync } from 'fs';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+import { readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
+import { getConfiguredRssUrls, isAllowedRssFeedUrl } from './urlSafety.js';
 import {
-  assertSafeOutboundUrl,
-  getConfiguredRssUrls,
-  isAllowedRssFeedUrl
-} from './urlSafety.js';
+  fetchOk,
+  fetchPublicUrl,
+  fetchWithTimeout,
+  isTimeoutError,
+  upstreamFailure
+} from './lib/http.js';
+import { processForecast } from './lib/forecast.js';
+import { mapEsaItem } from './lib/esa.js';
+import { summarizeSpeedTrend, summarizeUptime } from './lib/networkStats.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -19,36 +23,16 @@ const execFileAsync = promisify(execFile);
 
 const projectRoot = join(__dirname, '..');
 const configPath = join(projectRoot, 'config.json');
-const publicConfigPath = join(projectRoot, 'public', 'config.json');
 const dataDir = join(projectRoot, 'data');
 const networkDbPath = join(dataDir, 'speedtests.sqlite');
 
-function loadDotEnvFile() {
-  const envPath = join(projectRoot, '.env');
-  if (!existsSync(envPath)) return;
-
-  const lines = readFileSync(envPath, 'utf-8').split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    const equalsIndex = trimmed.indexOf('=');
-    if (equalsIndex <= 0) continue;
-
-    const key = trimmed.slice(0, equalsIndex).trim();
-    let value = trimmed.slice(equalsIndex + 1).trim();
-    if (!key || process.env[key] != null) continue;
-
-    if ((value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    }
-
-    process.env[key] = value;
-  }
+// Load optional provider keys from .env. Variables already set in the real
+// environment take precedence over the file.
+try {
+  process.loadEnvFile(join(projectRoot, '.env'));
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
 }
-
-loadDotEnvFile();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -296,10 +280,9 @@ migrateLegacySpeedTests();
 seedSpeedHistoryFromCurrentState();
 
 function loadServerConfig() {
-  const path = existsSync(configPath) ? configPath : publicConfigPath;
-  if (!existsSync(path)) return null;
+  if (!existsSync(configPath)) return null;
   try {
-    return JSON.parse(readFileSync(path, 'utf-8'));
+    return JSON.parse(readFileSync(configPath, 'utf-8'));
   } catch (e) {
     console.error('Failed to load config:', e.message);
     return null;
@@ -394,7 +377,8 @@ function toMbps(bitsPerSecond) {
 }
 
 function networkProbeErrorMessage(error, label) {
-  if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') {
+  // isTimeoutError covers fetch timeouts; ETIMEDOUT comes from the ping child process.
+  if (isTimeoutError(error) || error?.code === 'ETIMEDOUT' || error?.killed) {
     return `${label} timed out`;
   }
   return `${label} failed`;
@@ -403,9 +387,10 @@ function networkProbeErrorMessage(error, label) {
 async function probeInternetConnectivity() {
   const pingStart = Date.now();
   try {
-    await axios.get('https://speed.cloudflare.com/__down?bytes=1', {
-      timeout: CONNECTIVITY_PING_TIMEOUT_MS
+    const response = await fetchOk('https://speed.cloudflare.com/__down?bytes=1', {
+      timeoutMs: CONNECTIVITY_PING_TIMEOUT_MS
     });
+    await response.arrayBuffer();
     return {
       online: true,
       pingMs: Math.round((Date.now() - pingStart) * 100) / 100,
@@ -503,22 +488,24 @@ async function runSpeedProbe() {
   const uploadBuffer = Buffer.alloc(uploadBytes, 'a');
 
   const pingStart = Date.now();
-  await axios.get('https://speed.cloudflare.com/__down?bytes=1', { timeout: 10000 });
+  await (await fetchOk('https://speed.cloudflare.com/__down?bytes=1', { timeoutMs: 10000 })).arrayBuffer();
   const pingMs = Date.now() - pingStart;
 
+  // Time includes reading the whole body, not just the response headers.
   const downloadStart = Date.now();
-  await axios.get(`https://speed.cloudflare.com/__down?bytes=${downloadBytes}`, {
-    responseType: 'arraybuffer',
-    timeout: 30000
-  });
+  await (await fetchOk(`https://speed.cloudflare.com/__down?bytes=${downloadBytes}`, {
+    timeoutMs: 30000
+  })).arrayBuffer();
   const downloadDurationSec = Math.max((Date.now() - downloadStart) / 1000, 0.001);
   const downloadBitsPerSecond = (downloadBytes * 8) / downloadDurationSec;
 
   const uploadStart = Date.now();
-  await axios.post('https://speed.cloudflare.com/__up', uploadBuffer, {
+  await (await fetchOk('https://speed.cloudflare.com/__up', {
+    method: 'POST',
+    body: uploadBuffer,
     headers: { 'Content-Type': 'application/octet-stream' },
-    timeout: 30000
-  });
+    timeoutMs: 30000
+  })).arrayBuffer();
   const uploadDurationSec = Math.max((Date.now() - uploadStart) / 1000, 0.001);
   const uploadBitsPerSecond = (uploadBytes * 8) / uploadDurationSec;
 
@@ -636,88 +623,30 @@ function startConnectivityScheduler() {
   setInterval(runScheduledConnectivityPing, PING_INTERVAL_MS);
 }
 
-function percentChange(current, baseline) {
-  if (!Number.isFinite(Number(current)) || !Number.isFinite(Number(baseline)) || Number(baseline) <= 0) {
-    return null;
-  }
-  return Math.round(((Number(current) - Number(baseline)) / Number(baseline)) * 100);
-}
+const selectPreviousSpeedTestsStmt = networkDb.prepare(`
+  SELECT download_mbps, upload_mbps
+  FROM network_speed_history
+  WHERE tested_at < ?
+  ORDER BY tested_at DESC
+  LIMIT ?
+`);
+
+const selectPingHistorySinceStmt = networkDb.prepare(`
+  SELECT checked_at, internet_online
+  FROM network_ping_history
+  WHERE checked_at >= ?
+  ORDER BY checked_at ASC
+`);
 
 function getSpeedTrend(testedAt, downloadMbps, uploadMbps) {
   if (testedAt == null) return null;
-  const rows = networkDb.prepare(`
-    SELECT download_mbps, upload_mbps
-    FROM network_speed_history
-    WHERE tested_at < ?
-    ORDER BY tested_at DESC
-    LIMIT ?
-  `).all(testedAt, SPEED_TREND_SAMPLE_COUNT);
-
-  if (!rows.length) {
-    return {
-      sampleCount: 0,
-      downloadPct: null,
-      uploadPct: null
-    };
-  }
-
-  const averageDownload = rows.reduce((sum, row) => sum + row.download_mbps, 0) / rows.length;
-  const averageUpload = rows.reduce((sum, row) => sum + row.upload_mbps, 0) / rows.length;
-  return {
-    sampleCount: rows.length,
-    downloadPct: percentChange(downloadMbps, averageDownload),
-    uploadPct: percentChange(uploadMbps, averageUpload)
-  };
+  const rows = selectPreviousSpeedTestsStmt.all(testedAt, SPEED_TREND_SAMPLE_COUNT);
+  return summarizeSpeedTrend(rows, downloadMbps, uploadMbps);
 }
 
 function getUptimeSummary(generatedAt, windowHours) {
-  const windowMs = windowHours * 60 * 60 * 1000;
-  const rows = networkDb.prepare(`
-    SELECT checked_at, internet_online
-    FROM network_ping_history
-    WHERE checked_at >= ?
-    ORDER BY checked_at ASC
-  `).all(generatedAt - windowMs);
-
-  if (!rows.length) {
-    return {
-      windowHours,
-      sampleCount: 0,
-      uptimePercent: null,
-      outageCount: 0,
-      currentOutageDurationMs: null
-    };
-  }
-
-  const onlineSamples = rows.filter(row => row.internet_online === 1).length;
-  let outageCount = 0;
-  let previousOnline = true;
-  for (const row of rows) {
-    const online = row.internet_online === 1;
-    if (!online && previousOnline) {
-      outageCount += 1;
-    }
-    previousOnline = online;
-  }
-
-  const latest = rows[rows.length - 1];
-  let currentOutageDurationMs = null;
-  if (latest.internet_online !== 1) {
-    let outageStartedAt = latest.checked_at;
-    for (let i = rows.length - 2; i >= 0; i -= 1) {
-      if (rows[i].internet_online === 1) break;
-      outageStartedAt = rows[i].checked_at;
-    }
-    currentOutageDurationMs = generatedAt - outageStartedAt;
-  }
-
-  return {
-    windowHours,
-    sampleCount: rows.length,
-    uptimePercent: Math.round((onlineSamples / rows.length) * 1000) / 10,
-    outageCount,
-    currentOutageDurationMs
-  };
+  const rows = selectPingHistorySinceStmt.all(generatedAt - windowHours * 60 * 60 * 1000);
+  return summarizeUptime(rows, generatedAt, windowHours);
 }
 
 function getFailureContext(row, pingStale) {
@@ -810,10 +739,6 @@ app.get('/api/config', (req, res) => {
   }
 });
 
-// Enable CORS for all routes
-app.use(cors());
-app.use(express.json());
-
 // Serve static files from dist in production
 const distPath = join(__dirname, '..', 'dist');
 app.use(express.static(distPath));
@@ -830,6 +755,21 @@ function clampInteger(raw, fallback, min, max) {
   const parsed = Number.parseInt(String(raw ?? ''), 10);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(Math.max(parsed, min), max);
+}
+
+/**
+ * GET a provider's JSON search API. Returns status and parsed body without
+ * throwing on non-2xx, so routes can pass the upstream status through.
+ */
+async function fetchProviderJson(baseUrl, params, headers = {}) {
+  const url = `${baseUrl}?${new URLSearchParams(params)}`;
+  const response = await fetchWithTimeout(url, {
+    headers: { Accept: 'application/json', ...headers },
+    timeoutMs: 10000
+  });
+  const data = response.ok ? await response.json().catch(() => null) : null;
+  if (!response.ok) await response.body?.cancel();
+  return { status: response.status, statusText: response.statusText, data };
 }
 
 function missingImageProviderKey(provider, envName) {
@@ -854,24 +794,16 @@ app.get('/api/images/pexels', async (req, res) => {
     const limit = clampInteger(req.query.limit, 10, 1, 20);
     const page = clampInteger(req.query.page, 1, 1, 50);
 
-    const response = await axios.get(PEXELS_IMAGE_SEARCH_URL, {
-      params: {
-        query,
-        orientation: 'landscape',
-        per_page: limit,
-        page
-      },
-      headers: {
-        'Accept': 'application/json',
-        'Authorization': apiKey
-      },
-      timeout: 10000,
-      validateStatus: () => true
-    });
+    const response = await fetchProviderJson(PEXELS_IMAGE_SEARCH_URL, {
+      query,
+      orientation: 'landscape',
+      per_page: limit,
+      page
+    }, { Authorization: apiKey });
 
     if (response.status !== 200 || !Array.isArray(response.data?.photos)) {
       const message = response.statusText || 'Failed to fetch Pexels images';
-      return res.status(response.status || 502).json({ error: message });
+      return res.status(response.status === 200 ? 502 : response.status).json({ error: message });
     }
 
     const images = response.data.photos.map(photo => ({
@@ -896,9 +828,8 @@ app.get('/api/images/pexels', async (req, res) => {
     if (error.message === 'Invalid image query') {
       return res.status(400).json({ error: error.message });
     }
-    console.error('Error fetching Pexels images:', error);
-    const status = error.response?.status || 500;
-    const message = error.response?.statusText || 'Failed to fetch Pexels images';
+    console.error('Error fetching Pexels images:', error.message);
+    const { status, message } = upstreamFailure(error, 'Failed to fetch Pexels images');
     res.status(status).json({ error: message });
   }
 });
@@ -915,26 +846,19 @@ app.get('/api/images/pixabay', async (req, res) => {
     const limit = clampInteger(req.query.limit, 10, 3, 20);
     const page = clampInteger(req.query.page, 1, 1, 50);
 
-    const response = await axios.get(PIXABAY_IMAGE_SEARCH_URL, {
-      params: {
-        key: apiKey,
-        q: query,
-        image_type: 'photo',
-        orientation: 'horizontal',
-        safesearch: true,
-        per_page: limit,
-        page
-      },
-      headers: {
-        'Accept': 'application/json'
-      },
-      timeout: 10000,
-      validateStatus: () => true
+    const response = await fetchProviderJson(PIXABAY_IMAGE_SEARCH_URL, {
+      key: apiKey,
+      q: query,
+      image_type: 'photo',
+      orientation: 'horizontal',
+      safesearch: true,
+      per_page: limit,
+      page
     });
 
     if (response.status !== 200 || !Array.isArray(response.data?.hits)) {
       const message = response.statusText || 'Failed to fetch Pixabay images';
-      return res.status(response.status || 502).json({ error: message });
+      return res.status(response.status === 200 ? 502 : response.status).json({ error: message });
     }
 
     const images = response.data.hits.map(image => ({
@@ -959,9 +883,8 @@ app.get('/api/images/pixabay', async (req, res) => {
     if (error.message === 'Invalid image query') {
       return res.status(400).json({ error: error.message });
     }
-    console.error('Error fetching Pixabay images:', error);
-    const status = error.response?.status || 500;
-    const message = error.response?.statusText || 'Failed to fetch Pixabay images';
+    console.error('Error fetching Pixabay images:', error.message);
+    const { status, message } = upstreamFailure(error, 'Failed to fetch Pixabay images');
     res.status(status).json({ error: message });
   }
 });
@@ -978,25 +901,17 @@ app.get('/api/images/unsplash', async (req, res) => {
     const limit = clampInteger(req.query.limit, 10, 1, 20);
     const page = clampInteger(req.query.page, 1, 1, 50);
 
-    const response = await axios.get(UNSPLASH_IMAGE_SEARCH_URL, {
-      params: {
-        query,
-        orientation: 'landscape',
-        content_filter: 'high',
-        per_page: limit,
-        page
-      },
-      headers: {
-        'Accept': 'application/json',
-        'Authorization': `Client-ID ${apiKey}`
-      },
-      timeout: 10000,
-      validateStatus: () => true
-    });
+    const response = await fetchProviderJson(UNSPLASH_IMAGE_SEARCH_URL, {
+      query,
+      orientation: 'landscape',
+      content_filter: 'high',
+      per_page: limit,
+      page
+    }, { Authorization: `Client-ID ${apiKey}` });
 
     if (response.status !== 200 || !Array.isArray(response.data?.results)) {
       const message = response.statusText || 'Failed to fetch Unsplash images';
-      return res.status(response.status || 502).json({ error: message });
+      return res.status(response.status === 200 ? 502 : response.status).json({ error: message });
     }
 
     const images = response.data.results.map(photo => ({
@@ -1021,80 +936,11 @@ app.get('/api/images/unsplash', async (req, res) => {
     if (error.message === 'Invalid image query') {
       return res.status(400).json({ error: error.message });
     }
-    console.error('Error fetching Unsplash images:', error);
-    const status = error.response?.status || 500;
-    const message = error.response?.statusText || 'Failed to fetch Unsplash images';
+    console.error('Error fetching Unsplash images:', error.message);
+    const { status, message } = upstreamFailure(error, 'Failed to fetch Unsplash images');
     res.status(status).json({ error: message });
   }
 });
-
-// Djangoplicity (ESA/Hubble, ESA/Webb) exposes string fields as Python byte-string
-// reprs, e.g. "b'NASA, ESA...'" or "b\"Hubble's View...\"". The bytes are UTF-8, so
-// non-ASCII appears as \xNN escapes (e.g. \xe2\x80\x94 = em-dash). Strip the b'...'
-// wrapper, decode the escapes back into raw bytes, then interpret those bytes as UTF-8.
-function unwrapEsaString(value) {
-  if (typeof value !== 'string') return '';
-  const match = value.match(/^b(['"])([\s\S]*)\1$/);
-  if (!match) return value.trim();
-  const inner = match[2];
-
-  const bytes = [];
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if (ch !== '\\') {
-      // Non-ASCII source chars (rare) — push their UTF-8 bytes.
-      const code = inner.charCodeAt(i);
-      if (code < 0x80) bytes.push(code);
-      else for (const b of Buffer.from(ch, 'utf-8')) bytes.push(b);
-      continue;
-    }
-    const next = inner[i + 1];
-    if (next === 'x') {
-      bytes.push(parseInt(inner.substr(i + 2, 2), 16));
-      i += 3;
-    } else if (next === 'n') { bytes.push(0x0a); i += 1; }
-    else if (next === 't') { bytes.push(0x09); i += 1; }
-    else if (next === 'r') { bytes.push(0x0d); i += 1; }
-    else if (next === '\\') { bytes.push(0x5c); i += 1; }
-    else if (next === "'") { bytes.push(0x27); i += 1; }
-    else if (next === '"') { bytes.push(0x22); i += 1; }
-    else { bytes.push(0x5c); } // lone backslash
-  }
-  return Buffer.from(bytes).toString('utf-8').replace(/\s+/g, ' ').trim();
-}
-
-function mapEsaItem(item, source) {
-  const formats = item?.formats_url || {};
-  const url = formats.banner1920 || formats.large || formats.screen;
-  if (!url) return null;
-  // Djangoplicity JSON uses flat dotted keys, not nested objects.
-  const dims = item?.['Spatial.ReferenceDimension'];
-  const width = Array.isArray(dims) ? parseFloat(dims[0]) : NaN;
-  const height = Array.isArray(dims) ? parseFloat(dims[1]) : NaN;
-  const credit = unwrapEsaString(item?.Credit) || unwrapEsaString(item?.Creator);
-  const subjectNames = Array.isArray(item?.['Subject.Name'])
-    ? item['Subject.Name'].map(unwrapEsaString).filter(Boolean)
-    : [];
-  return {
-    id: item?.ID || item?.ResourceID || url,
-    title: unwrapEsaString(item?.Title) || 'ESA space image',
-    url,
-    thumbnail: formats.thumb700x || formats.thumb350x || url,
-    creator: credit || null,
-    creator_url: item?.CreatorURL || null,
-    provider: 'esa',
-    source,
-    foreign_landing_url: item?.ReferenceURL || null,
-    attribution: credit ? `${credit} (CC BY 4.0)` : 'ESA (CC BY 4.0)',
-    mature: false,
-    width: Number.isFinite(width) ? width : undefined,
-    height: Number.isFinite(height) ? height : undefined,
-    filetype: 'image/jpeg',
-    // Retained only for optional soft-filtering by query keyword.
-    _keywords: [unwrapEsaString(item?.Title), ...subjectNames]
-      .filter(Boolean).join(' ').toLowerCase()
-  };
-}
 
 let esaCache = [];
 let esaLastFetch = 0;
@@ -1110,14 +956,17 @@ const ESA_RETRY_DELAY_MS = 45000;
 async function fetchEsaFeed(feed) {
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const response = await axios.get(feed.url, {
-        headers: { 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' },
-        responseType: 'json',
-        timeout: ESA_FETCH_TIMEOUT_MS,
-        validateStatus: () => true
+      const response = await fetchWithTimeout(feed.url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        timeoutMs: ESA_FETCH_TIMEOUT_MS
       });
-      if (response.status !== 200 || !Array.isArray(response.data)) return [];
-      return response.data
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        return [];
+      }
+      const data = await response.json();
+      if (!Array.isArray(data)) return [];
+      return data
         .map(item => mapEsaItem(item, feed.source))
         .filter(Boolean);
     } catch (error) {
@@ -1191,21 +1040,20 @@ app.get('/api/rss', async (req, res) => {
       return res.status(403).json({ error: 'RSS feed URL not allowed' });
     }
 
-    assertSafeOutboundUrl(url);
-
-    const response = await axios.get(url, {
+    // Some publishers (e.g. The Guardian) reject a bare fake browser user agent,
+    // so identify honestly and ask for feed formats.
+    const response = await fetchPublicUrl(url, {
       headers: {
-        'User-Agent': 'Mozilla/5.0'
-      },
-      responseType: 'text'
+        'User-Agent': 'homeorganizer/1.0 (RSS reader)',
+        Accept: 'application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8'
+      }
     });
-    
+
     res.setHeader('Content-Type', 'application/xml');
-    res.send(response.data);
+    res.send(await response.text());
   } catch (error) {
-    console.error('Error fetching RSS feed:', error);
-    const status = error.response?.status || 500;
-    const message = error.response?.statusText || 'Failed to fetch RSS feed';
+    console.error(`Error fetching RSS feed ${req.query.url}:`, error.message);
+    const { status, message } = upstreamFailure(error, 'Failed to fetch RSS feed');
     res.status(status).json({ error: message });
   }
 });
@@ -1219,18 +1067,15 @@ app.get('/api/calendar', async (req, res) => {
       return res.status(400).json({ error: 'Calendar URL not configured' });
     }
 
-    assertSafeOutboundUrl(url);
-
-    const response = await axios.get(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      responseType: 'text'
+    const response = await fetchPublicUrl(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' }
     });
     res.setHeader('Content-Type', 'text/calendar');
-    res.send(response.data);
+    res.send(await response.text());
   } catch (error) {
-    console.error('Error fetching calendar:', error);
-    const status = error.response?.status || 500;
-    const message = error.response?.statusText || 'Failed to fetch calendar';
+    // Log only the message: the private calendar URL must not reach the logs.
+    console.error('Error fetching calendar:', error.message);
+    const { status, message } = upstreamFailure(error, 'Failed to fetch calendar');
     res.status(status).json({ error: message });
   }
 });
@@ -1243,16 +1088,19 @@ app.get('/api/weather', async (req, res) => {
     if (!apiKey || apiKey === 'YOUR_OPENWEATHER_API_KEY' || !location?.city) {
       return res.status(503).json({ error: 'Weather not configured' });
     }
-    const city = encodeURIComponent(location.city);
-    const country = encodeURIComponent(location.country);
-    const currentUrl = `https://api.openweathermap.org/data/2.5/weather?q=${city},${country}&appid=${apiKey}&units=metric`;
-    const forecastUrl = `https://api.openweathermap.org/data/2.5/forecast?q=${city},${country}&appid=${apiKey}&units=metric`;
-    const [currentRes, forecastRes] = await Promise.all([
-      axios.get(currentUrl),
-      axios.get(forecastUrl).catch(() => ({ data: null }))
+    const params = new URLSearchParams({
+      q: [location.city, location.country].filter(Boolean).join(','),
+      appid: apiKey,
+      units: 'metric'
+    });
+    const getJson = async endpoint => {
+      const response = await fetchOk(`https://api.openweathermap.org/data/2.5/${endpoint}?${params}`);
+      return response.json();
+    };
+    const [currentData, forecastData] = await Promise.all([
+      getJson('weather'),
+      getJson('forecast').catch(() => null)
     ]);
-    const currentData = currentRes.data;
-    const forecastData = forecastRes.data;
     const dailyForecast = processForecast(forecastData);
     const today = dailyForecast[0];
     const expectedPrecip = today ? { pop: today.pop, precipitation: today.precipitation } : null;
@@ -1276,8 +1124,10 @@ app.get('/api/weather', async (req, res) => {
       location: `${currentData.name}, ${currentData.sys.country}`
     });
   } catch (error) {
-    console.error('Error fetching weather:', error);
-    res.status(error.response?.status || 500).json({ error: error.response?.statusText || 'Weather unavailable' });
+    // Log only the message: request URLs carry the API key.
+    console.error('Error fetching weather:', error.message);
+    const { status, message } = upstreamFailure(error, 'Weather unavailable');
+    res.status(status).json({ error: message });
   }
 });
 
@@ -1290,52 +1140,12 @@ app.get('/api/network-status', (req, res) => {
   }
 });
 
-function processForecast(forecastData) {
-  if (!forecastData?.list) return [];
-  const dailyData = {};
-  forecastData.list.forEach(item => {
-    const date = new Date(item.dt * 1000);
-    const dayKey = date.toDateString();
-    if (!dailyData[dayKey]) {
-      dailyData[dayKey] = { date, temps: [], conditions: [], descriptions: [], icons: [], pops: [], rainMm: 0, snowMm: 0 };
-    }
-    dailyData[dayKey].temps.push(item.main.temp);
-    dailyData[dayKey].conditions.push(item.weather[0].main);
-    dailyData[dayKey].descriptions.push(item.weather[0].description ?? item.weather[0].main);
-    dailyData[dayKey].icons.push(item.weather[0].icon);
-    if (item.pop != null) dailyData[dayKey].pops.push(item.pop);
-    dailyData[dayKey].rainMm += item.rain?.['3h'] ?? item.rain?.['1h'] ?? 0;
-    dailyData[dayKey].snowMm += item.snow?.['3h'] ?? item.snow?.['1h'] ?? 0;
-  });
-  return Object.values(dailyData).slice(0, 7).map(day => {
-    const popMax = day.pops?.length ? Math.round(Math.max(...day.pops) * 100) : null;
-    const rainMm = (day.rainMm || 0) > 0 ? Math.round(day.rainMm * 10) / 10 : null;
-    const snowMm = (day.snowMm || 0) > 0 ? Math.round(day.snowMm * 10) / 10 : null;
-    const mid = Math.floor(day.conditions.length / 2);
-    const condition = day.conditions[mid];
-    // Precipitation in correct unit: snow → cm (from mm liquid equiv), rain/other → mm
-    const precipitation = condition === 'Snow' && snowMm != null
-      ? Math.round((snowMm / 10) * 10) / 10
-      : rainMm != null ? rainMm : null;
-    return {
-      date: day.date,
-      dayName: day.date.toLocaleDateString('en-US', { weekday: 'short' }),
-      high: Math.round(Math.max(...day.temps)),
-      low: Math.round(Math.min(...day.temps)),
-      condition,
-      description: day.descriptions[mid] ?? condition,
-      icon: day.icons[mid],
-      pop: popMax,
-      precipitation
-    };
-  });
-}
-
 const indexPath = join(distPath, 'index.html');
 const hasBuild = existsSync(indexPath);
 
-// Serve the Vue app for all other routes (SPA fallback)
-app.get('*', (req, res) => {
+// Serve the Vue app for all other routes (SPA fallback).
+// Express 5 needs a named wildcard; the braces also match "/".
+app.get('/{*splat}', (req, res) => {
   if (!hasBuild) {
     res.status(503).set('Content-Type', 'text/html').send(
       '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Build required</title></head><body style="font-family:sans-serif;padding:2rem;max-width:40em;">' +
@@ -1347,7 +1157,8 @@ app.get('*', (req, res) => {
   res.sendFile(indexPath);
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, error => {
+  if (error) throw error;
   console.log(`Server running on http://localhost:${PORT}`);
   console.log(`API endpoints available at http://localhost:${PORT}/api`);
   startSpeedTestScheduler();
