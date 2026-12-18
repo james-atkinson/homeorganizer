@@ -148,13 +148,22 @@ const thresholds = computed(() => ({
   }
 }));
 
+// The server marks old results stale, but if the server itself can't be
+// reached the last response stays on screen, so also age it on the clock.
+const FALLBACK_STALE_AFTER_MS = 7 * 60 * 1000;
+const pingStale = computed(() => {
+  const { pingStale: serverSaysStale, lastPingAt, pingStaleAfterMs } = status.value;
+  if (serverSaysStale || !lastPingAt) return true;
+  return now.value - lastPingAt > (pingStaleAfterMs || FALLBACK_STALE_AFTER_MS);
+});
+
 const statusDotClass = computed(() => {
   if (!status.value.online) return 'status-dot-offline';
-  return status.value.pingStale ? 'status-dot-stale' : 'status-dot-online';
+  return pingStale.value ? 'status-dot-stale' : 'status-dot-online';
 });
 
 const pingQualityLabel = computed(() => {
-  if (status.value.pingStale) return 'Stale';
+  if (pingStale.value) return 'Stale';
   if (!status.value.online) return 'Offline';
   return qualityLabel('ping', status.value.pingMs);
 });

@@ -53,6 +53,23 @@ echo "Node.js version: $(node -v)"
 sudo corepack enable pnpm
 echo "pnpm version: $(pnpm -v)"
 
+# config.json used to live in public/, which Vite copies into dist/. It now
+# belongs at the project root. Move an old one before building.
+if [ -f public/config.json ]; then
+  if [ -f config.json ]; then
+    echo "ERROR: both public/config.json and config.json exist."
+    echo "The server uses ./config.json. Delete public/config.json (it holds secrets"
+    echo "and would be copied into dist/), then run this script again."
+    exit 1
+  fi
+  echo "Moving public/config.json to the project root (./config.json)..."
+  mv public/config.json config.json
+  chmod 600 config.json
+fi
+if [ ! -f config.json ]; then
+  echo "NOTE: no config.json yet; the server will start with defaults (no calendar or weather)."
+fi
+
 # Dependencies and build
 echo "Installing dependencies and building..."
 pnpm install --frozen-lockfile

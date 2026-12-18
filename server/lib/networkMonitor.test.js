@@ -35,6 +35,7 @@ test('a connectivity check is stored and reported', async () => {
   const status = monitor.getStatus();
   assert.equal(status.online, true);
   assert.equal(status.pingStale, false);
+  assert.ok(status.pingStaleAfterMs > 0, 'tells the display when results go stale');
   assert.equal(status.pingMs, 42);
   assert.equal(status.failureContext, null);
   assert.deepEqual(status.localNetwork, {

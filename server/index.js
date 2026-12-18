@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
@@ -44,6 +44,9 @@ app.listen(PORT, error => {
   console.log(`Household timezone: ${timezone}`);
   monitor.start();
   warm();
+  if (existsSync(join(projectRoot, 'public', 'config.json'))) {
+    console.warn('WARNING: public/config.json is no longer read and gets copied into dist/ by the build. Move it to the project root (./config.json).');
+  }
   if (!hasBuild) {
     console.warn('WARNING: dist/ has no index.html. Run "pnpm run build". Browsers will see a "Build required" page.');
   }
