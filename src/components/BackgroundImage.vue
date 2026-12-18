@@ -5,7 +5,7 @@
       v-for="(layer, index) in layers"
       :key="index"
       class="background-layer"
-      :class="{ front: index === front }"
+      :class="{ front: index === front, empty: !layer.url }"
       :src="layer.url || undefined"
       :crossorigin="layer.cors ? 'anonymous' : undefined"
       alt=""
@@ -163,6 +163,13 @@ usePolling(rotate, async () => {
   opacity: 1;
   z-index: 1;
   transition: opacity 2s ease;
+}
+
+/* Chromium 72 draws an <img> with no src as a broken image (a light border
+   round the whole screen and an icon), so hide a layer until it has a photo.
+   visibility, unlike display:none, still lets its first fade-in run. */
+.background-layer.empty {
+  visibility: hidden;
 }
 
 .background-overlay {
