@@ -34,6 +34,20 @@ export function applyHouseholdTimezone(timezone, { warn = console.warn } = {}) {
   return currentTimezone();
 }
 
+const UTC_ZONES = /^(UTC|GMT|Etc\/(UTC|GMT|Universal|Zulu)|Universal|Zulu)$/i;
+
+/**
+ * A startup warning when no household timezone is configured and the server
+ * runs on UTC (normal for servers): every time on the display would be off.
+ * @returns {string|null}
+ */
+export function missingTimezoneWarning(configured, effective) {
+  if (configured || !UTC_ZONES.test(effective ?? '')) return null;
+  return `WARNING: no "timezone" in config.json and the server clock is ${effective}, ` +
+    'so the clock and calendar will show UTC times. Add e.g. "timezone": "America/Edmonton" ' +
+    'to config.json and restart the service.';
+}
+
 export function currentTimezone() {
   return Intl.DateTimeFormat().resolvedOptions().timeZone;
 }

@@ -113,7 +113,7 @@ Every setting is optional: anything missing or invalid falls back to the default
 }
 ```
 
-Optional IANA timezone for the household (defaults to the server's system timezone). The server computes calendar days, event times and the clock in this zone and sends them to the display, so the Pi's own (outdated) timezone settings don't matter. Restart the server after changing it.
+IANA timezone for the household. **Set this if the server's clock is UTC** (the usual setup for a server), otherwise the clock and every event will show UTC times; the server logs a warning at startup when it is missing on a UTC machine. Without it the server's system timezone is used. The server computes calendar days, event times and the clock in this zone and sends them to the display, so the Pi's own (outdated) timezone settings don't matter. Restart the server after changing it.
 
 ### Calendar
 

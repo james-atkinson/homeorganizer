@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { createConfigStore } from './lib/configStore.js';
-import { applyHouseholdTimezone } from './lib/householdTime.js';
+import { applyHouseholdTimezone, missingTimezoneWarning } from './lib/householdTime.js';
 import { createNetworkMonitor } from './lib/networkMonitor.js';
 import { openNetworkStore } from './lib/networkStore.js';
 
@@ -42,6 +42,8 @@ app.listen(PORT, error => {
   if (error) throw error;
   console.log(`Server running on http://localhost:${PORT}`);
   console.log(`Household timezone: ${timezone}`);
+  const timezoneWarning = missingTimezoneWarning(getConfig().timezone, timezone);
+  if (timezoneWarning) console.warn(timezoneWarning);
   monitor.start();
   warm();
   if (existsSync(join(projectRoot, 'public', 'config.json'))) {
