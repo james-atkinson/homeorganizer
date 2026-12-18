@@ -6,12 +6,6 @@ const BLOCKED_HOSTNAMES = new Set([
   'metadata.goog'
 ]);
 
-function normalizeUrlString(rawUrl) {
-  const parsed = new URL(rawUrl);
-  parsed.hash = '';
-  return parsed.toString();
-}
-
 function isBlockedIp(address) {
   if (address === '::1' || address === '0:0:0:0:0:0:0:1') return true;
   if (address.startsWith('::ffff:')) {
@@ -72,21 +66,4 @@ export function assertSafeOutboundUrl(rawUrl, options = {}) {
   }
 
   return parsed;
-}
-
-export function getConfiguredRssUrls(config) {
-  const feeds = config?.news?.rssFeeds ?? [];
-  return feeds
-    .filter(feed => feed && feed.enabled !== false && feed.url)
-    .map(feed => normalizeUrlString(feed.url));
-}
-
-export function isAllowedRssFeedUrl(rawUrl, allowedUrls) {
-  if (!allowedUrls.length) return false;
-  try {
-    const normalized = normalizeUrlString(rawUrl);
-    return allowedUrls.includes(normalized);
-  } catch {
-    return false;
-  }
 }

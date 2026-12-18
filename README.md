@@ -22,7 +22,7 @@ A Vue 3 application for a kitchen display board featuring calendar, weather, con
 
 ## Architecture
 
-- **Backend API Server** (Express 5, Node 24): Runs on port 3000, serves the built frontend, and provides proxy endpoints for RSS feeds, image providers, weather and the calendar so API keys and the private calendar URL stay on the server
+- **Backend API Server** (Express 5, Node 24): Runs on port 3000 and serves the built frontend. It does the heavy lifting so the Pi only renders: it parses the calendar (expanding recurring events and resolving holidays), fetches and parses every RSS feed in parallel, builds the wallpaper pool from all image providers, and proxies weather. Results are cached and refreshed in the background, and API keys and the private calendar URL never leave the server. Endpoints: `/api/time`, `/api/config`, `/api/calendar?from=YYYY-MM-DD&days=N`, `/api/news`, `/api/wallpapers`, `/api/weather`, `/api/network-status`
 - **Frontend** (Vue 3 + Vite 8): The display interface that calls the backend API endpoints
 - **Display** (Raspberry Pi, Chromium 72): Opens the server's URL in kiosk mode. Nothing else runs on the Pi.
 
@@ -101,15 +101,29 @@ Chromium opens the URL in full-screen kiosk mode on login. The URL is saved in `
 
 Create or edit `config.json` at the **project root**. Never put it in `public/`: Vite serves and copies everything in that folder, so the file would be readable by anyone on your network. The server reads `config.json` and never serves it directly; the web interface receives a sanitized copy from `/api/config` (API keys and private calendar URLs are omitted). `config.json` is in `.gitignore` so secrets are not committed.
 
+### Timezone
+
+```json
+{
+  "timezone": "America/Edmonton"
+}
+```
+
+Optional IANA timezone for the household (defaults to the server's system timezone). The server computes calendar days, event times and the clock in this zone and sends them to the display, so the Pi's own (outdated) timezone settings don't matter. Restart the server after changing it.
+
 ### Calendar
 
 ```json
 {
   "calendar": {
-    "icsUrl": "https://calendar.google.com/calendar/ical/YOUR_CALENDAR_ID/basic.ics"
+    "icsUrl": "https://calendar.google.com/calendar/ical/YOUR_CALENDAR_ID/basic.ics",
+    "holidayCountry": "CA",
+    "holidayState": "AB"
   }
 }
 ```
+
+- `holidayCountry` / `holidayState` (optional): which public holidays theme today's calendar cell (defaults: `CA`, no province). Uses [date-holidays](https://github.com/commenthol/date-holidays) codes.
 
 To get your Google Calendar .ics URL:
 1. Open Google Calendar
@@ -332,7 +346,7 @@ The backend stores recent ping and speed-test history in `data/speedtests.sqlite
 homeorganizer/
 ├── server/
 │   ├── index.js         # Express server and API routes
-│   └── lib/             # Server helpers (HTTP, forecast, ESA feed, network stats)
+│   └── lib/             # Calendar, news, wallpapers, household time, caching, HTTP helpers
 ├── src/
 │   ├── components/      # Vue components
 │   ├── services/        # API service modules

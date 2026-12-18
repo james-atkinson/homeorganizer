@@ -17,7 +17,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { loadConfig } from '../utils/config.js';
-import { getRandomWallpaper } from '../services/wallpaper.js';
+import { getNextWallpaper } from '../services/wallpaper.js';
 
 const DEFAULT_OVERLAY_OPACITY = 0.3;
 const FALLBACK_BACKGROUND = 'linear-gradient(135deg, #162033 0%, #263f5f 48%, #111827 100%)';
@@ -86,7 +86,7 @@ function opacityForLuminance(luminance) {
 
 async function loadRandomImage() {
   try {
-    const img = await getRandomWallpaper();
+    const img = await getNextWallpaper();
     currentImage.value = img;
     credit.value = img.credit;
     const luminance = img.url ? await measureBrightness(img.url) : null;

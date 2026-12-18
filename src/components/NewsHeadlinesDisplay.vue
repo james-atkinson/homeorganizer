@@ -13,6 +13,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { fetchHeadlines } from '../services/news.js';
 import { loadConfig } from '../utils/config.js';
+import { nowMs } from '../utils/householdTime.js';
 
 const headlines = ref([]);
 const currentHeadlineIndex = ref(0);
@@ -30,8 +31,7 @@ const sourceWithAge = computed(() => {
 
 function timeAgo(date) {
   if (!date || !(date instanceof Date) || isNaN(date.getTime())) return '';
-  const now = new Date();
-  const diffMs = now - date;
+  const diffMs = nowMs() - date.getTime();
   const diffMins = Math.floor(diffMs / (60 * 1000));
   const diffHours = Math.floor(diffMs / (60 * 60 * 1000));
   const diffDays = Math.floor(diffMs / (24 * 60 * 60 * 1000));

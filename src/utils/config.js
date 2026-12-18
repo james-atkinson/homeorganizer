@@ -170,7 +170,3 @@ function getDefaultConfig() {
     }
   };
 }
-
-export function getConfig() {
-  return config || getDefaultConfig();
-}

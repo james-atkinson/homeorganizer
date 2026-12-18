@@ -1,14 +1,13 @@
 import Holidays from 'date-holidays';
-import { getConfig } from './config.js';
 
 /**
  * Resolved CSS theme keys for `.day-cell.today.today--{key}`.
  * Priority: library holiday (mapped or generic `holiday`) beats event-derived themes.
  * Among events (no holiday): dental > wellness > birthday > vacation > reminder > default.
  *
- * Public holidays come from `date-holidays` using `calendar.holidayCountry` /
- * `calendar.holidayState` from config (defaults: Canada, no province). Override in
- * `config.json` if your household uses another jurisdiction.
+ * Public holidays come from `date-holidays` for the `holidayCountry` /
+ * `holidayState` options (defaults: Canada, no province), which the server
+ * takes from `calendar.holidayCountry` / `calendar.holidayState` in config.json.
  *
  * Wellness matches general medical care, mental health, and common specialist titles
  * (see WELLNESS_PATTERNS). Dental stays separate (DENTAL_PATTERNS).
@@ -36,15 +35,9 @@ export function resetTodayHighlightHolidayCache() {
   holidaysCache = { key: '', instance: null };
 }
 
-function calendarConfig() {
-  const cfg = getConfig();
-  return (cfg && cfg.calendar) || {};
-}
-
-function getOrCreateHolidays() {
-  const cal = calendarConfig();
-  const country = String(cal.holidayCountry || 'CA').toUpperCase();
-  const state = String(cal.holidayState || '').trim().toUpperCase();
+function getOrCreateHolidays(holidayCountry, holidayState) {
+  const country = String(holidayCountry || 'CA').toUpperCase();
+  const state = String(holidayState || '').trim().toUpperCase();
   const key = `${country}|${state}`;
   if (holidaysCache.key === key && holidaysCache.instance) {
     return holidaysCache.instance;
@@ -280,7 +273,11 @@ export function resolveEventDerivedTheme(events) {
 /**
  * @param {Date} date - calendar day (any time; normalized internally)
  * @param {Array<{summary?: string, description?: string, categories?: string[]}>} events - events for that day
- * @param {{ holidayChecker?: { isHoliday: (d: Date) => false|Array<{name: string}> } }} [options]
+ * @param {{
+ *   holidayChecker?: { isHoliday: (d: Date) => false|Array<{name: string}> },
+ *   holidayCountry?: string,
+ *   holidayState?: string
+ * }} [options]
  * @returns {string} theme key in TODAY_HIGHLIGHT_THEMES
  */
 export function resolveTodayHighlight(date, events = [], options = {}) {
@@ -291,7 +288,7 @@ export function resolveTodayHighlight(date, events = [], options = {}) {
   if (checker && typeof checker.isHoliday === 'function') {
     holidayResult = checker.isHoliday(local);
   } else {
-    const hd = getOrCreateHolidays();
+    const hd = getOrCreateHolidays(options.holidayCountry, options.holidayState);
     if (hd) {
       holidayResult = hd.isHoliday(local);
     }

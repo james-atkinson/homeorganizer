@@ -2,6 +2,7 @@ import { createApp } from 'vue'
 import './styles/main.css'
 import App from './App.vue'
 import { setFatalError } from './utils/fatalError.js'
+import { startHouseholdTimeSync } from './utils/householdTime.js'
 
 const app = createApp(App)
 
@@ -11,7 +12,9 @@ app.config.errorHandler = (err) => {
   setFatalError(err)
 }
 
-app.mount('#app')
+// Mount once household time is known (or the sync gave up), so the first
+// render already uses the server's clock and timezone.
+startHouseholdTimeSync().then(() => app.mount('#app'))
 
 // Browser-level handlers for uncaught errors (only after app is mounted)
 window.addEventListener('error', (event) => {

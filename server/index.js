@@ -5,17 +5,20 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
-import { getConfiguredRssUrls, isAllowedRssFeedUrl } from './urlSafety.js';
-import {
-  fetchOk,
-  fetchPublicUrl,
-  fetchWithTimeout,
-  isTimeoutError,
-  upstreamFailure
-} from './lib/http.js';
+import { fetchOk, fetchPublicUrl, isTimeoutError, upstreamFailure } from './lib/http.js';
 import { processForecast } from './lib/forecast.js';
-import { mapEsaItem } from './lib/esa.js';
 import { summarizeSpeedTrend, summarizeUptime } from './lib/networkStats.js';
+import { createCachedResource } from './lib/cache.js';
+import { parseCalendar } from './lib/calendarEvents.js';
+import { buildCalendarPayload, MAX_RANGE_DAYS } from './lib/calendarPayload.js';
+import {
+  applyHouseholdTimezone,
+  currentTimezone,
+  dateFromDayKey,
+  utcOffsetMinutes
+} from './lib/householdTime.js';
+import { aggregateHeadlines } from './lib/news.js';
+import { buildWallpaperPool, configuredImageProviders } from './lib/wallpapers.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -34,6 +37,10 @@ try {
   if (error.code !== 'ENOENT') throw error;
 }
 
+// Run in the household's timezone (config `timezone`, default: the system's),
+// so dates and labels computed here are household time. Restart to change it.
+const householdTimezone = applyHouseholdTimezone(loadServerConfig()?.timezone);
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -45,14 +52,9 @@ const SPEED_TEST_STALE_MS = SPEED_TEST_INTERVAL_MS * 3;
 const LOCAL_NETWORK_PING_TIMEOUT_MS = 3000;
 const HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const SPEED_TREND_SAMPLE_COUNT = 7;
-const PEXELS_IMAGE_SEARCH_URL = 'https://api.pexels.com/v1/search';
-const PIXABAY_IMAGE_SEARCH_URL = 'https://pixabay.com/api/';
-const UNSPLASH_IMAGE_SEARCH_URL = 'https://api.unsplash.com/search/photos';
-const ESA_IMAGE_FEEDS = [
-  { url: 'https://esahubble.org/images/json/', source: 'esa/hubble' },
-  { url: 'https://esawebb.org/images/json/', source: 'esa/webb' }
-];
-const ESA_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const CALENDAR_CACHE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_NEWS_REFRESH_MS = 10 * 60 * 1000;
+const DEFAULT_WALLPAPER_POOL_REFRESH_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_NETWORK_STATUS_CONFIG = {
   uptimeWindowHours: 24,
   localCheck: {
@@ -287,19 +289,6 @@ function loadServerConfig() {
     console.error('Failed to load config:', e.message);
     return null;
   }
-}
-
-function configuredImageProviders(providers) {
-  const defaults = ['pexels', 'pixabay', 'unsplash'];
-  const list = Array.isArray(providers) && providers.length ? providers : defaults;
-  const configured = list.filter(provider => {
-    if (provider === 'pexels') return Boolean(process.env.PEXELS_API_KEY);
-    if (provider === 'pixabay') return Boolean(process.env.PIXABAY_API_KEY);
-    if (provider === 'unsplash') return Boolean(process.env.UNSPLASH_ACCESS_KEY);
-    if (provider === 'esa') return true; // keyless: ESA/Hubble + ESA/Webb (CC BY 4.0)
-    return false;
-  });
-  return configured;
 }
 
 function positiveNumber(value, fallback) {
@@ -743,340 +732,126 @@ app.get('/api/config', (req, res) => {
 const distPath = join(__dirname, '..', 'dist');
 app.use(express.static(distPath));
 
-function sanitizeImageQuery(raw) {
-  const value = String(raw || '').trim();
-  if (!value || value.length > 80) {
-    throw new Error('Invalid image query');
-  }
-  return value;
-}
-
 function clampInteger(raw, fallback, min, max) {
   const parsed = Number.parseInt(String(raw ?? ''), 10);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(Math.max(parsed, min), max);
 }
 
-/**
- * GET a provider's JSON search API. Returns status and parsed body without
- * throwing on non-2xx, so routes can pass the upstream status through.
- */
-async function fetchProviderJson(baseUrl, params, headers = {}) {
-  const url = `${baseUrl}?${new URLSearchParams(params)}`;
-  const response = await fetchWithTimeout(url, {
-    headers: { Accept: 'application/json', ...headers },
-    timeoutMs: 10000
+// Household time for the display: server clock, timezone and current UTC offset.
+// The Pi's Chromium 72 has outdated timezone rules, so it uses these instead.
+app.get('/api/time', (req, res) => {
+  const now = new Date();
+  res.json({
+    now: now.getTime(),
+    timezone: householdTimezone,
+    utcOffsetMinutes: utcOffsetMinutes(now)
   });
-  const data = response.ok ? await response.json().catch(() => null) : null;
-  if (!response.ok) await response.body?.cancel();
-  return { status: response.status, statusText: response.statusText, data };
+});
+
+// --- Calendar: parsed once per refresh, expanded per request ---
+
+let calendarCache = { url: null, resource: null };
+
+function getCalendarResource(url) {
+  if (calendarCache.url !== url) {
+    calendarCache = {
+      url,
+      resource: createCachedResource(async () => {
+        const response = await fetchPublicUrl(url, { headers: { 'User-Agent': 'homeorganizer/1.0 (calendar)' } });
+        return parseCalendar(await response.text());
+      }, {
+        ttlMs: CALENDAR_CACHE_TTL_MS,
+        // Log only the message: the private calendar URL must not reach the logs.
+        onError: error => console.error('Calendar refresh failed:', error.message)
+      })
+    };
+  }
+  return calendarCache.resource;
 }
 
-function missingImageProviderKey(provider, envName) {
-  return {
-    status: 503,
-    body: {
-      error: `${provider} API key not configured`,
-      env: envName
-    }
-  };
-}
-
-app.get('/api/images/pexels', async (req, res) => {
-  try {
-    const apiKey = process.env.PEXELS_API_KEY;
-    if (!apiKey) {
-      const error = missingImageProviderKey('Pexels', 'PEXELS_API_KEY');
-      return res.status(error.status).json(error.body);
-    }
-
-    const query = sanitizeImageQuery(req.query.query || req.query.q);
-    const limit = clampInteger(req.query.limit, 10, 1, 20);
-    const page = clampInteger(req.query.page, 1, 1, 50);
-
-    const response = await fetchProviderJson(PEXELS_IMAGE_SEARCH_URL, {
-      query,
-      orientation: 'landscape',
-      per_page: limit,
-      page
-    }, { Authorization: apiKey });
-
-    if (response.status !== 200 || !Array.isArray(response.data?.photos)) {
-      const message = response.statusText || 'Failed to fetch Pexels images';
-      return res.status(response.status === 200 ? 502 : response.status).json({ error: message });
-    }
-
-    const images = response.data.photos.map(photo => ({
-      id: photo.id,
-      title: photo.alt || `Pexels photo by ${photo.photographer}`,
-      url: photo.src?.landscape || photo.src?.large2x || photo.src?.large || photo.src?.original,
-      thumbnail: photo.src?.medium || photo.src?.small,
-      creator: photo.photographer,
-      creator_url: photo.photographer_url,
-      provider: 'pexels',
-      source: 'pexels',
-      foreign_landing_url: photo.url,
-      attribution: `Photo by ${photo.photographer} on Pexels`,
-      mature: false,
-      width: photo.width,
-      height: photo.height,
-      filetype: 'image/jpeg'
-    }));
-
-    res.json({ images });
-  } catch (error) {
-    if (error.message === 'Invalid image query') {
-      return res.status(400).json({ error: error.message });
-    }
-    console.error('Error fetching Pexels images:', error.message);
-    const { status, message } = upstreamFailure(error, 'Failed to fetch Pexels images');
-    res.status(status).json({ error: message });
-  }
-});
-
-app.get('/api/images/pixabay', async (req, res) => {
-  try {
-    const apiKey = process.env.PIXABAY_API_KEY;
-    if (!apiKey) {
-      const error = missingImageProviderKey('Pixabay', 'PIXABAY_API_KEY');
-      return res.status(error.status).json(error.body);
-    }
-
-    const query = sanitizeImageQuery(req.query.query || req.query.q);
-    const limit = clampInteger(req.query.limit, 10, 3, 20);
-    const page = clampInteger(req.query.page, 1, 1, 50);
-
-    const response = await fetchProviderJson(PIXABAY_IMAGE_SEARCH_URL, {
-      key: apiKey,
-      q: query,
-      image_type: 'photo',
-      orientation: 'horizontal',
-      safesearch: true,
-      per_page: limit,
-      page
-    });
-
-    if (response.status !== 200 || !Array.isArray(response.data?.hits)) {
-      const message = response.statusText || 'Failed to fetch Pixabay images';
-      return res.status(response.status === 200 ? 502 : response.status).json({ error: message });
-    }
-
-    const images = response.data.hits.map(image => ({
-      id: image.id,
-      title: image.tags || 'Pixabay photo',
-      url: image.largeImageURL || image.webformatURL,
-      thumbnail: image.previewURL || image.webformatURL,
-      creator: image.user,
-      creator_url: image.user ? `https://pixabay.com/users/${image.user}-${image.user_id}/` : null,
-      provider: 'pixabay',
-      source: 'pixabay',
-      foreign_landing_url: image.pageURL,
-      attribution: image.user ? `Image by ${image.user} on Pixabay` : 'Image from Pixabay',
-      mature: false,
-      width: image.imageWidth,
-      height: image.imageHeight,
-      filetype: 'image/jpeg'
-    }));
-
-    res.json({ images });
-  } catch (error) {
-    if (error.message === 'Invalid image query') {
-      return res.status(400).json({ error: error.message });
-    }
-    console.error('Error fetching Pixabay images:', error.message);
-    const { status, message } = upstreamFailure(error, 'Failed to fetch Pixabay images');
-    res.status(status).json({ error: message });
-  }
-});
-
-app.get('/api/images/unsplash', async (req, res) => {
-  try {
-    const apiKey = process.env.UNSPLASH_ACCESS_KEY;
-    if (!apiKey) {
-      const error = missingImageProviderKey('Unsplash', 'UNSPLASH_ACCESS_KEY');
-      return res.status(error.status).json(error.body);
-    }
-
-    const query = sanitizeImageQuery(req.query.query || req.query.q);
-    const limit = clampInteger(req.query.limit, 10, 1, 20);
-    const page = clampInteger(req.query.page, 1, 1, 50);
-
-    const response = await fetchProviderJson(UNSPLASH_IMAGE_SEARCH_URL, {
-      query,
-      orientation: 'landscape',
-      content_filter: 'high',
-      per_page: limit,
-      page
-    }, { Authorization: `Client-ID ${apiKey}` });
-
-    if (response.status !== 200 || !Array.isArray(response.data?.results)) {
-      const message = response.statusText || 'Failed to fetch Unsplash images';
-      return res.status(response.status === 200 ? 502 : response.status).json({ error: message });
-    }
-
-    const images = response.data.results.map(photo => ({
-      id: photo.id,
-      title: photo.alt_description || photo.description || `Unsplash photo by ${photo.user?.name}`,
-      url: photo.urls?.regular || photo.urls?.full,
-      thumbnail: photo.urls?.small || photo.urls?.thumb,
-      creator: photo.user?.name,
-      creator_url: photo.user?.links?.html,
-      provider: 'unsplash',
-      source: 'unsplash',
-      foreign_landing_url: photo.links?.html,
-      attribution: photo.user?.name ? `Photo by ${photo.user.name} on Unsplash` : 'Photo from Unsplash',
-      mature: false,
-      width: photo.width,
-      height: photo.height,
-      filetype: 'image/jpeg'
-    }));
-
-    res.json({ images });
-  } catch (error) {
-    if (error.message === 'Invalid image query') {
-      return res.status(400).json({ error: error.message });
-    }
-    console.error('Error fetching Unsplash images:', error.message);
-    const { status, message } = upstreamFailure(error, 'Failed to fetch Unsplash images');
-    res.status(status).json({ error: message });
-  }
-});
-
-let esaCache = [];
-let esaLastFetch = 0;
-
-// Fetch and map one ESA feed, retrying once. The feed itself is fast (~0.4s), but a
-// cold request can time out when it races the server's periodic speed test, which
-// saturates the link (worst case ~60s). So back off before the retry to let an
-// in-flight speed test finish, rather than firing the second attempt into the same
-// congestion. This keeps a cold miss from leaving the pool empty until the next rotation.
-const ESA_FETCH_TIMEOUT_MS = 20000;
-const ESA_RETRY_DELAY_MS = 45000;
-
-async function fetchEsaFeed(feed) {
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const response = await fetchWithTimeout(feed.url, {
-        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
-        timeoutMs: ESA_FETCH_TIMEOUT_MS
-      });
-      if (response.status !== 200) {
-        await response.body?.cancel();
-        return [];
-      }
-      const data = await response.json();
-      if (!Array.isArray(data)) return [];
-      return data
-        .map(item => mapEsaItem(item, feed.source))
-        .filter(Boolean);
-    } catch (error) {
-      const willRetry = attempt < 2;
-      console.error(
-        `Error fetching ${feed.source} feed${willRetry ? ' (retrying)' : ''}:`,
-        error.message
-      );
-      if (!willRetry) return [];
-      await new Promise(resolve => setTimeout(resolve, ESA_RETRY_DELAY_MS));
-    }
-  }
-  return [];
-}
-
-async function getEsaImages() {
-  if (esaCache.length && Date.now() - esaLastFetch < ESA_CACHE_TTL_MS) {
-    return esaCache;
-  }
-
-  const results = await Promise.all(ESA_IMAGE_FEEDS.map(fetchEsaFeed));
-
-  const images = results.flat();
-  if (images.length) {
-    esaCache = images;
-    esaLastFetch = Date.now();
-  }
-  return esaCache;
-}
-
-app.get('/api/images/esa', async (req, res) => {
-  try {
-    const limit = clampInteger(req.query.limit, 10, 1, 20);
-    const page = clampInteger(req.query.page, 1, 1, 50);
-    const rawQuery = String(req.query.query || req.query.q || '').trim().toLowerCase();
-
-    let images = await getEsaImages();
-    if (!images.length) {
-      return res.status(502).json({ error: 'Failed to fetch ESA images' });
-    }
-
-    // ESA feeds have no upstream text search. Soft-filter by keyword when a query is
-    // given, but fall back to the full pool if nothing matches so rotation never stalls.
-    if (rawQuery) {
-      const matched = images.filter(image => image._keywords.includes(rawQuery));
-      if (matched.length) images = matched;
-    }
-
-    const start = (page - 1) * limit;
-    const slice = images.slice(start, start + limit).map(({ _keywords, ...image }) => image);
-
-    res.json({ images: slice });
-  } catch (error) {
-    console.error('Error fetching ESA images:', error);
-    res.status(500).json({ error: 'Failed to fetch ESA images' });
-  }
-});
-
-// RSS feed proxy endpoint
-app.get('/api/rss', async (req, res) => {
-  try {
-    const url = req.query.url;
-
-    if (!url) {
-      return res.status(400).json({ error: 'URL parameter is required' });
-    }
-
-    const config = loadServerConfig();
-    const allowedUrls = getConfiguredRssUrls(config);
-    if (!isAllowedRssFeedUrl(url, allowedUrls)) {
-      return res.status(403).json({ error: 'RSS feed URL not allowed' });
-    }
-
-    // Some publishers (e.g. The Guardian) reject a bare fake browser user agent,
-    // so identify honestly and ask for feed formats.
-    const response = await fetchPublicUrl(url, {
-      headers: {
-        'User-Agent': 'homeorganizer/1.0 (RSS reader)',
-        Accept: 'application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8'
-      }
-    });
-
-    res.setHeader('Content-Type', 'application/xml');
-    res.send(await response.text());
-  } catch (error) {
-    console.error(`Error fetching RSS feed ${req.query.url}:`, error.message);
-    const { status, message } = upstreamFailure(error, 'Failed to fetch RSS feed');
-    res.status(status).json({ error: message });
-  }
-});
-
-// Calendar .ics proxy endpoint (uses server config when url not provided)
+// GET /api/calendar?from=YYYY-MM-DD&days=N  (household dates)
 app.get('/api/calendar', async (req, res) => {
-  try {
-    const config = loadServerConfig();
-    const url = config?.calendar?.icsUrl;
-    if (!url) {
-      return res.status(400).json({ error: 'Calendar URL not configured' });
-    }
+  const config = loadServerConfig();
+  const url = config?.calendar?.icsUrl;
+  if (!url) {
+    return res.status(400).json({ error: 'Calendar URL not configured' });
+  }
+  const rangeStart = dateFromDayKey(req.query.from);
+  if (!rangeStart) {
+    return res.status(400).json({ error: 'from must be a YYYY-MM-DD date' });
+  }
+  const days = clampInteger(req.query.days, 35, 1, MAX_RANGE_DAYS);
 
-    const response = await fetchPublicUrl(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0' }
+  try {
+    const calendar = await getCalendarResource(url).get();
+    res.json({
+      generatedAt: Date.now(),
+      timezone: householdTimezone,
+      ...buildCalendarPayload(calendar, {
+        rangeStart,
+        days,
+        holidayCountry: config.calendar.holidayCountry,
+        holidayState: config.calendar.holidayState
+      })
     });
-    res.setHeader('Content-Type', 'text/calendar');
-    res.send(await response.text());
   } catch (error) {
-    // Log only the message: the private calendar URL must not reach the logs.
-    console.error('Error fetching calendar:', error.message);
+    console.error('Error loading calendar:', error.message);
     const { status, message } = upstreamFailure(error, 'Failed to fetch calendar');
     res.status(status).json({ error: message });
+  }
+});
+
+// --- News: every configured feed fetched in parallel, cached between refreshes ---
+
+async function fetchFeedText(url) {
+  // Some publishers (e.g. The Guardian) reject a bare fake browser user agent,
+  // so identify honestly and ask for feed formats.
+  const response = await fetchPublicUrl(url, {
+    headers: {
+      'User-Agent': 'homeorganizer/1.0 (RSS reader)',
+      Accept: 'application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8'
+    }
+  });
+  return response.text();
+}
+
+const newsResource = createCachedResource(
+  () => aggregateHeadlines(loadServerConfig()?.news?.rssFeeds, fetchFeedText),
+  {
+    ttlMs: () => positiveNumber(loadServerConfig()?.news?.refreshInterval, DEFAULT_NEWS_REFRESH_MS),
+    onError: error => console.error('News refresh failed:', error.message)
+  }
+);
+
+app.get('/api/news', async (req, res) => {
+  try {
+    const { headlines, failedFeeds } = await newsResource.get();
+    res.json({ generatedAt: newsResource.loadedAt, headlines, failedFeeds });
+  } catch (error) {
+    res.status(502).json({ error: 'News feeds failed to load' });
+  }
+});
+
+// --- Wallpapers: one shuffled pool from all configured providers ---
+
+const wallpaperResource = createCachedResource(
+  () => {
+    const wallpaper = loadServerConfig()?.wallpaper || {};
+    return buildWallpaperPool({ providers: wallpaper.providers, queries: wallpaper.queries });
+  },
+  {
+    ttlMs: () => positiveNumber(loadServerConfig()?.wallpaper?.imagePoolRefreshInterval, DEFAULT_WALLPAPER_POOL_REFRESH_MS),
+    onError: error => console.error('Wallpaper pool refresh failed:', error.message)
+  }
+);
+
+app.get('/api/wallpapers', async (req, res) => {
+  try {
+    const images = await wallpaperResource.get();
+    res.json({ generatedAt: wallpaperResource.loadedAt, images });
+  } catch (error) {
+    res.status(502).json({ error: 'Wallpapers failed to load' });
   }
 });
 
@@ -1143,6 +918,11 @@ app.get('/api/network-status', (req, res) => {
 const indexPath = join(distPath, 'index.html');
 const hasBuild = existsSync(indexPath);
 
+// Unknown API paths get a JSON 404 rather than the app's HTML.
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'Not found' });
+});
+
 // Serve the Vue app for all other routes (SPA fallback).
 // Express 5 needs a named wildcard; the braces also match "/".
 app.get('/{*splat}', (req, res) => {
@@ -1161,8 +941,11 @@ app.listen(PORT, error => {
   if (error) throw error;
   console.log(`Server running on http://localhost:${PORT}`);
   console.log(`API endpoints available at http://localhost:${PORT}/api`);
+  console.log(`Household timezone: ${currentTimezone()}`);
   startSpeedTestScheduler();
   startConnectivityScheduler();
+  newsResource.warm();
+  wallpaperResource.warm();
   if (!hasBuild) {
     console.warn('WARNING: dist/ has no index.html. Run "pnpm run build". Browsers will see a "Build required" page.');
   }

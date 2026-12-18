@@ -23,9 +23,9 @@
                   :key="ev.id"
                   class="day-event"
                   :style="{ '--event-bg': eventColor(ev) }"
-                  :title="ev.summary + (ev.isAllDay ? '' : ' ' + formatEventTime(ev))"
+                  :title="ev.summary + (ev.isAllDay ? '' : ' ' + ev.startLabel)"
                 >
-                  <div class="event-time">{{ ev.isAllDay ? 'All day' : formatEventTime(ev) }}</div>
+                  <div class="event-time">{{ ev.isAllDay ? 'All day' : ev.startLabel }}</div>
                   <div class="event-summary">{{ ev.summary }}</div>
                 </div>
               </div>
@@ -39,31 +39,26 @@
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue';
-import { getEventsInRange } from '../services/calendar.js';
+import { getCalendarRange } from '../services/calendar.js';
 import {
-  addLocalDays,
-  compareWithinDay,
-  occursOnDay,
-  startOfLocalDay
-} from '../utils/calendarEvents.js';
-import {
-  resolveTodayHighlight,
-  sanitizeTodayHighlightTheme
-} from '../utils/calendarTodayHighlight.js';
+  addDaysToKey,
+  dayOfMonth,
+  daysBetweenKeys,
+  firstOfMonthKey,
+  formatDayKey,
+  householdDayKey,
+  lastOfMonthKey,
+  weekdayOfKey
+} from '../utils/householdTime.js';
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
-// First of the month being shown, and today's local midnight. Both are refs so
-// the grid and the today highlight move on their own at month/day rollover.
-const currentMonth = ref(firstOfMonth(new Date()));
-const today = ref(startOfLocalDay(new Date()));
-const events = ref([]);
+// Household date ("YYYY-MM-DD"). The grid and the today highlight follow it,
+// so both move on their own at month and day rollover.
+const todayKey = ref(householdDayKey());
+const calendar = ref({ today: null, todayTheme: 'default', events: [] });
 
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-function firstOfMonth(date) {
-  return new Date(date.getFullYear(), date.getMonth(), 1);
-}
 
 function dayCellClassList(day) {
   const list = {
@@ -76,12 +71,8 @@ function dayCellClassList(day) {
   return list;
 }
 
-function formatEventTime(event) {
-  return event.start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
-}
-
 function eventColor(event) {
-  const str = (event.uid || event.summary || '') + event.start.getTime();
+  const str = event.id || event.summary || '';
   let hash = 0;
   for (let i = 0; i < str.length; i++) {
     hash = ((hash << 5) - hash) + str.charCodeAt(i);
@@ -91,65 +82,60 @@ function eventColor(event) {
   return `hsla(${hue}, 20%, 32%, 0.38)`;
 }
 
-const monthYear = computed(() => {
-  return currentMonth.value.toLocaleDateString('en-US', {
-    month: 'long',
-    year: 'numeric'
-  });
-});
+/** All-day events first, then by start time. */
+function compareWithinDay(a, b) {
+  if (a.isAllDay !== b.isAllDay) return a.isAllDay ? -1 : 1;
+  return a.isAllDay ? 0 : a.start - b.start;
+}
 
-/** Visible grid: from the Sunday on/before the 1st to the day after the Saturday on/after month end. */
+const monthKey = computed(() => firstOfMonthKey(todayKey.value));
+
+const monthYear = computed(() => formatDayKey(monthKey.value, { month: 'long', year: 'numeric' }));
+
+/** Visible grid: the Sunday on/before the 1st through the Saturday on/after month end. */
 const gridRange = computed(() => {
-  const first = currentMonth.value;
-  const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
-  return {
-    start: addLocalDays(first, -first.getDay()),
-    end: addLocalDays(last, 7 - last.getDay())
-  };
+  const first = monthKey.value;
+  const last = lastOfMonthKey(first);
+  const start = addDaysToKey(first, -weekdayOfKey(first));
+  const end = addDaysToKey(last, 7 - weekdayOfKey(last)); // exclusive
+  return { start, days: daysBetweenKeys(start, end) };
 });
 
 const calendarDays = computed(() => {
-  const { start, end } = gridRange.value;
-  const month = currentMonth.value.getMonth();
-  const days = [];
+  const { start, days } = gridRange.value;
+  const month = monthKey.value.slice(0, 7);
+  const { today, todayTheme, events } = calendar.value;
+  const cells = [];
 
-  for (let day = start; day < end; day = addLocalDays(day, 1)) {
-    const dayEvents = events.value
-      .filter(event => occursOnDay(event, day))
-      .sort(compareWithinDay);
-    const isToday = day.getTime() === today.value.getTime();
-
-    days.push({
-      key: day.getTime(),
-      date: day.getDate(),
-      isCurrentMonth: day.getMonth() === month,
+  for (let i = 0; i < days; i++) {
+    const key = addDaysToKey(start, i);
+    const isToday = key === todayKey.value;
+    cells.push({
+      key,
+      date: dayOfMonth(key),
+      isCurrentMonth: key.slice(0, 7) === month,
       isToday,
-      todayHighlight: isToday
-        ? sanitizeTodayHighlightTheme(resolveTodayHighlight(day, dayEvents))
-        : null,
-      events: dayEvents
+      // The server picks today's theme (holidays, event keywords).
+      todayHighlight: isToday ? (today === key ? todayTheme : 'default') : null,
+      events: events.filter(event => event.days.includes(key)).sort(compareWithinDay)
     });
   }
 
-  return days;
+  return cells;
 });
 
 async function loadEvents() {
   try {
-    const { start, end } = gridRange.value;
-    events.value = await getEventsInRange(start, end);
+    const { start, days } = gridRange.value;
+    calendar.value = await getCalendarRange(start, days);
   } catch (error) {
     console.error('Error loading calendar events:', error);
   }
 }
 
-// Advance the grid at month rollover and the highlight at midnight, then reload.
 function refreshCalendar() {
-  const now = new Date();
-  const month = firstOfMonth(now);
-  if (month.getTime() !== currentMonth.value.getTime()) currentMonth.value = month;
-  const day = startOfLocalDay(now);
-  if (day.getTime() !== today.value.getTime()) today.value = day;
+  const key = householdDayKey();
+  if (key !== todayKey.value) todayKey.value = key;
   loadEvents();
 }
 

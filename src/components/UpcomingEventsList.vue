@@ -9,8 +9,8 @@
     <div v-else class="events-list">
       <div v-for="event in events" :key="event.id" class="event-item">
         <div class="event-date">
-          <div class="event-day">{{ formatDay(event.start) }}</div>
-          <div class="event-month">{{ formatMonth(event.start) }}</div>
+          <div class="event-day">{{ dayOfMonth(event.startDay) }}</div>
+          <div class="event-month">{{ formatDayKey(event.startDay, { month: 'short' }) }}</div>
         </div>
         <div class="event-details">
           <div class="event-top-row">
@@ -28,7 +28,13 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { getUpcomingEvents } from '../services/calendar.js';
-import { allDaySpanDays, localDaysBetween } from '../utils/calendarEvents.js';
+import {
+  dayOfMonth,
+  daysBetweenKeys,
+  formatDayKey,
+  householdDayKey,
+  nowMs
+} from '../utils/householdTime.js';
 
 const UPCOMING_DAYS = 15;
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
@@ -54,20 +60,12 @@ async function loadEvents() {
   }
 }
 
-function formatDay(date) {
-  return date.getDate();
-}
-
-function formatMonth(date) {
-  return date.toLocaleDateString('en-US', { month: 'short' });
-}
-
 function timeUntil(event) {
-  const now = new Date();
-  const diffMins = Math.floor((event.start - now) / (60 * 1000));
-  const diffHours = Math.floor((event.start - now) / (60 * 60 * 1000));
-  // Calendar days (today = 0), so "in 2 days" is right regardless of time of day.
-  const diffCalendarDays = localDaysBetween(now, event.start);
+  const now = nowMs();
+  const diffMins = Math.floor((event.start.getTime() - now) / (60 * 1000));
+  const diffHours = Math.floor((event.start.getTime() - now) / (60 * 60 * 1000));
+  // Household calendar days (today = 0), so "in 2 days" is right regardless of time of day.
+  const diffCalendarDays = daysBetweenKeys(householdDayKey(now), event.startDay);
 
   if (event.isAllDay) {
     if (diffCalendarDays <= 0) return diffCalendarDays === 0 ? 'Today' : 'Ongoing';
@@ -83,19 +81,11 @@ function timeUntil(event) {
   return `in ${diffCalendarDays} days`;
 }
 
-function formatClock(date) {
-  return date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
-}
-
 function formatTime(event) {
   if (event.isAllDay) {
-    const dayCount = allDaySpanDays(event);
-    return dayCount > 1 ? `${dayCount} days` : 'All Day';
+    return event.spanDays > 1 ? `${event.spanDays} days` : 'All Day';
   }
-  if (event.end > event.start) {
-    return `${formatClock(event.start)} - ${formatClock(event.end)}`;
-  }
-  return formatClock(event.start);
+  return event.endLabel ? `${event.startLabel} - ${event.endLabel}` : event.startLabel;
 }
 
 let refreshInterval = null;

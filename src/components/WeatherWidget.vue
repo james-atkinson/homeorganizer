@@ -75,6 +75,7 @@
 import { ref, onMounted, onUnmounted } from 'vue';
 import { loadConfig } from '../utils/config.js';
 import { fetchWeather } from '../services/weather.js';
+import { formatClock } from '../utils/householdTime.js';
 
 const weather = ref(null);
 const loading = ref(true);
@@ -96,8 +97,7 @@ function weatherIconClass(icon) {
 
 function formatSunTime(timestamp) {
   if (timestamp == null) return '--:--';
-  const d = new Date(timestamp * 1000);
-  return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+  return formatClock(timestamp * 1000);
 }
 
 function windDirection(deg) {

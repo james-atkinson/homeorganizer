@@ -7,24 +7,16 @@
 
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue';
+import { formatClock, formatLongDate, nowMs } from '../utils/householdTime.js';
 
 const formattedDate = ref('');
 const formattedTime = ref('');
 
+// Household time from the server, not the Pi's own timezone rules or clock.
 function updateDateTime() {
-  const now = new Date();
-  
-  formattedDate.value = now.toLocaleDateString('en-US', {
-    weekday: 'long',
-    month: 'long',
-    day: 'numeric'
-  });
-  
-  formattedTime.value = now.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
-  });
+  const now = nowMs();
+  formattedDate.value = formatLongDate(now);
+  formattedTime.value = formatClock(now);
 }
 
 let intervalId = null;

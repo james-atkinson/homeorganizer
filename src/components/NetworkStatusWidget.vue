@@ -46,6 +46,7 @@
 <script setup>
 import { computed, ref, onMounted, onUnmounted } from 'vue';
 import { fetchNetworkStatus } from '../services/networkStatus.js';
+import { nowMs } from '../utils/householdTime.js';
 
 const status = ref({
   online: false,
@@ -86,7 +87,7 @@ function formatMetric(value) {
 
 function formatAge(timestamp) {
   if (!timestamp) return 'never checked';
-  const ageMs = Math.max(Date.now() - timestamp, 0);
+  const ageMs = Math.max(nowMs() - timestamp, 0);
   const seconds = Math.round(ageMs / 1000);
   if (seconds < 60) return `${seconds}s ago`;
   const minutes = Math.round(seconds / 60);
@@ -210,7 +211,7 @@ const uptimeText = computed(() => {
   if (!uptime || !uptime.sampleCount) return 'collecting uptime history';
   const outages = `${uptime.outageCount} ${pluralize(uptime.outageCount, 'outage', 'outages')}`;
   const outageDetail = uptime.currentOutageDurationMs != null
-    ? `, current outage ${formatAge(Date.now() - uptime.currentOutageDurationMs)}`
+    ? `, current outage ${formatAge(nowMs() - uptime.currentOutageDurationMs)}`
     : '';
   return `${uptime.windowHours}h uptime: ${formatMetric(uptime.uptimePercent)}%, ${outages}${outageDetail}`;
 });
