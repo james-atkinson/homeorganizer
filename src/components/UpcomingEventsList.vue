@@ -7,7 +7,7 @@
     <div v-if="loading" class="loading">Loading events...</div>
     <div v-else-if="events.length === 0" class="no-events">No upcoming events</div>
     <div v-else class="events-list">
-      <div v-for="event in events" :key="event.uid" class="event-item">
+      <div v-for="event in events" :key="event.id" class="event-item">
         <div class="event-date">
           <div class="event-day">{{ formatDay(event.start) }}</div>
           <div class="event-month">{{ formatMonth(event.start) }}</div>
@@ -28,8 +28,13 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { getUpcomingEvents } from '../services/calendar.js';
+import { allDaySpanDays, localDaysBetween } from '../utils/calendarEvents.js';
+
+const UPCOMING_DAYS = 15;
+const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
 const events = ref([]);
+// Only the first load shows "Loading"; refreshes swap the list in place.
 const loading = ref(true);
 
 const densityClass = computed(() => {
@@ -41,9 +46,7 @@ const densityClass = computed(() => {
 
 async function loadEvents() {
   try {
-    loading.value = true;
-    const upcoming = await getUpcomingEvents(15);
-    events.value = upcoming;
+    events.value = await getUpcomingEvents(UPCOMING_DAYS);
   } catch (error) {
     console.error('Error loading events:', error);
   } finally {
@@ -61,17 +64,16 @@ function formatMonth(date) {
 
 function timeUntil(event) {
   const now = new Date();
-  const start = new Date(event.start);
-  const diffMs = start - now;
-  const diffMins = Math.floor(diffMs / (60 * 1000));
-  const diffHours = Math.floor(diffMs / (60 * 60 * 1000));
+  const diffMins = Math.floor((event.start - now) / (60 * 1000));
+  const diffHours = Math.floor((event.start - now) / (60 * 60 * 1000));
+  // Calendar days (today = 0), so "in 2 days" is right regardless of time of day.
+  const diffCalendarDays = localDaysBetween(now, event.start);
 
-  // Use calendar days (today = day 0) so "in 2 days" is correct
-  const nowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const startDay = new Date(start.getFullYear(), start.getMonth(), start.getDate());
-  const diffCalendarDays = Math.round((startDay - nowStart) / (24 * 60 * 60 * 1000));
-
-  if (diffMins < 0) return 'Started';
+  if (event.isAllDay) {
+    if (diffCalendarDays <= 0) return diffCalendarDays === 0 ? 'Today' : 'Ongoing';
+  } else if (diffMins < 0) {
+    return 'Started';
+  }
   if (diffCalendarDays === 0) {
     if (diffMins < 60) return diffMins <= 1 ? 'in 1 minute' : `in ${diffMins} minutes`;
     if (diffHours < 24) return diffHours === 1 ? 'in 1 hour' : `in ${diffHours} hours`;
@@ -81,41 +83,26 @@ function timeUntil(event) {
   return `in ${diffCalendarDays} days`;
 }
 
+function formatClock(date) {
+  return date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
 function formatTime(event) {
   if (event.isAllDay) {
-    const msPerDay = 24 * 60 * 60 * 1000;
-    const eventStartUTC = Date.UTC(event.start.getUTCFullYear(), event.start.getUTCMonth(), event.start.getUTCDate());
-    const eventEndUTC = Date.UTC(event.end.getUTCFullYear(), event.end.getUTCMonth(), event.end.getUTCDate());
-    const dayCount = Math.round((eventEndUTC - eventStartUTC) / msPerDay);
-    if (dayCount > 1) {
-      return dayCount === 2 ? '2 days' : `${dayCount} days`;
-    }
-    return 'All Day';
+    const dayCount = allDaySpanDays(event);
+    return dayCount > 1 ? `${dayCount} days` : 'All Day';
   }
-
-  const start = event.start.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
-  });
-  
-  if (event.end) {
-    const end = event.end.toLocaleTimeString('en-US', {
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true
-    });
-    return `${start} - ${end}`;
+  if (event.end > event.start) {
+    return `${formatClock(event.start)} - ${formatClock(event.end)}`;
   }
-  
-  return start;
+  return formatClock(event.start);
 }
 
 let refreshInterval = null;
 
 onMounted(() => {
   loadEvents();
-  refreshInterval = setInterval(loadEvents, 5 * 60 * 1000); // Refresh every 5 minutes
+  refreshInterval = setInterval(loadEvents, REFRESH_INTERVAL_MS);
 });
 
 onUnmounted(() => {

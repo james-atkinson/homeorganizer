@@ -107,11 +107,12 @@ function windDirection(deg) {
   return dirs[i];
 }
 
+// Only the first load shows "Loading"; refreshes swap data in place, and a
+// failed refresh keeps the last good forecast on screen.
 async function loadWeather() {
   try {
-    loading.value = true;
     const data = await fetchWeather();
-    weather.value = data;
+    if (data) weather.value = data;
   } catch (error) {
     console.error('Error loading weather:', error);
   } finally {

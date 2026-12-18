@@ -48,15 +48,18 @@ function timeAgo(date) {
 let headlineInterval = null;
 let refreshInterval = null;
 
+// On refresh, keep the ticker where it is: carry on from the headline on
+// screen if it is still in the new list, otherwise from the same position.
 async function loadHeadlines() {
   try {
+    const shown = currentHeadline.value;
     const fetched = await fetchHeadlines();
+    if (!fetched.length) return;
+    const sameIndex = shown
+      ? fetched.findIndex(h => h.title === shown.title && h.source === shown.source)
+      : -1;
     headlines.value = fetched;
-    
-    // Reset index if we got new headlines
-    if (headlines.value.length > 0) {
-      currentHeadlineIndex.value = 0;
-    }
+    currentHeadlineIndex.value = sameIndex >= 0 ? sameIndex : currentHeadlineIndex.value % fetched.length;
   } catch (error) {
     console.error('Error loading headlines:', error);
   }
@@ -85,10 +88,8 @@ onMounted(async () => {
   await startRotation();
   
   const config = await loadConfig();
-  refreshInterval = setInterval(async () => {
-    await loadHeadlines();
-    await startRotation(); // Restart rotation with new headlines
-  }, config.news.refreshInterval);
+  // The rotation timer keeps running across refreshes so each headline gets its full time.
+  refreshInterval = setInterval(loadHeadlines, config.news.refreshInterval);
 });
 
 onUnmounted(() => {
