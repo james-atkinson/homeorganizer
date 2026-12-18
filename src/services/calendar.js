@@ -1,7 +1,6 @@
-import { setFatalError, clearFatalError, fatalError } from '../utils/fatalError.js';
+import { clearError, reportError } from '../utils/errors.js';
 import { householdDayKey, nowMs } from '../utils/householdTime.js';
 
-const CALENDAR_ERROR_MSG = 'Calendar failed to load';
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 // Last good response per range, so a failed refresh keeps showing events.
@@ -26,13 +25,13 @@ export async function getCalendarRange(fromKey, days) {
     const data = await response.json();
     const payload = { today: data.today, todayTheme: data.todayTheme, events: data.events.map(revive) };
     lastGood.set(cacheKey, payload);
-    if (fatalError.value === CALENDAR_ERROR_MSG) clearFatalError();
+    clearError('calendar');
     return payload;
   } catch (error) {
     console.error('Error fetching calendar events:', error);
     const previous = lastGood.get(cacheKey);
     if (previous) return previous;
-    if (!lastGood.size) setFatalError(CALENDAR_ERROR_MSG);
+    if (!lastGood.size) reportError('calendar', 'Calendar failed to load');
     return { today: null, todayTheme: 'default', events: [] };
   }
 }

@@ -44,9 +44,11 @@
 </template>
 
 <script setup>
-import { computed, ref, onMounted, onUnmounted } from 'vue';
+import { computed, ref } from 'vue';
+import { useNow } from '../composables/useNow.js';
+import { usePolling } from '../composables/usePolling.js';
 import { fetchNetworkStatus } from '../services/networkStatus.js';
-import { nowMs } from '../utils/householdTime.js';
+import { DEFAULT_CLIENT_CONFIG } from '../utils/config.js';
 
 const status = ref({
   online: false,
@@ -63,22 +65,10 @@ const status = ref({
   speedTest: null
 });
 const loading = ref(true);
-let refreshInterval = null;
+// Ticks every second so "checked 12s ago" stays current between polls.
+const now = useNow();
 
-const DEFAULT_THRESHOLDS = {
-  ping: {
-    goodMs: 60,
-    slowMs: 150
-  },
-  download: {
-    goodMbps: 50,
-    limitedMbps: 15
-  },
-  upload: {
-    goodMbps: 10,
-    limitedMbps: 3
-  }
-};
+const DEFAULT_THRESHOLDS = DEFAULT_CLIENT_CONFIG.networkStatus.thresholds;
 
 function formatMetric(value) {
   if (value == null || Number.isNaN(Number(value))) return '--';
@@ -87,7 +77,7 @@ function formatMetric(value) {
 
 function formatAge(timestamp) {
   if (!timestamp) return 'never checked';
-  const ageMs = Math.max(nowMs() - timestamp, 0);
+  const ageMs = Math.max(now.value - timestamp, 0);
   const seconds = Math.round(ageMs / 1000);
   if (seconds < 60) return `${seconds}s ago`;
   const minutes = Math.round(seconds / 60);
@@ -211,30 +201,19 @@ const uptimeText = computed(() => {
   if (!uptime || !uptime.sampleCount) return 'collecting uptime history';
   const outages = `${uptime.outageCount} ${pluralize(uptime.outageCount, 'outage', 'outages')}`;
   const outageDetail = uptime.currentOutageDurationMs != null
-    ? `, current outage ${formatAge(nowMs() - uptime.currentOutageDurationMs)}`
+    ? `, current outage ${formatAge(now.value - uptime.currentOutageDurationMs)}`
     : '';
   return `${uptime.windowHours}h uptime: ${formatMetric(uptime.uptimePercent)}%, ${outages}${outageDetail}`;
 });
 
-async function loadNetworkStatus() {
+usePolling(async () => {
   try {
-    if (!status.value.generatedAt) {
-      loading.value = true;
-    }
-    status.value = await fetchNetworkStatus({ force: true });
+    const latest = await fetchNetworkStatus();
+    if (latest) status.value = latest;
   } finally {
     loading.value = false;
   }
-}
-
-onMounted(() => {
-  loadNetworkStatus();
-  refreshInterval = setInterval(loadNetworkStatus, 30 * 1000);
-});
-
-onUnmounted(() => {
-  if (refreshInterval) clearInterval(refreshInterval);
-});
+}, 30 * 1000);
 </script>
 
 <style scoped>

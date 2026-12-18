@@ -11,7 +11,7 @@
     "dev:server": "node server/index.js",
     "dev:client": "vite",
     "build": "vite build",
-    "test": "node --test \"src/**/*.test.js\" \"server/**/*.test.js\"",
+    "test": "node --test \"src/**/*.test.js\" \"server/**/*.test.js\" \"shared/**/*.test.js\"",
     "preview": "vite preview",
     "start": "node server/index.js"
   },

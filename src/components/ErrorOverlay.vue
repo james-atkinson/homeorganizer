@@ -1,13 +1,13 @@
 <template>
   <Transition name="error-slide">
-    <div v-if="fatalError" class="error-overlay" role="alert">
-      <span class="error-message">{{ fatalError }}</span>
+    <div v-if="errorMessages.length" class="error-overlay" role="alert">
+      <span class="error-message">{{ errorMessages.join(' · ') }}</span>
     </div>
   </Transition>
 </template>
 
 <script setup>
-import { fatalError } from '../utils/fatalError.js';
+import { errorMessages } from '../utils/errors.js';
 </script>
 
 <style scoped>
@@ -39,23 +39,6 @@ import { fatalError } from '../utils/fatalError.js';
   white-space: nowrap;
 }
 
-.error-dismiss {
-  flex-shrink: 0;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: none;
-  background: rgba(255, 255, 255, 0.2);
-  color: #fff;
-  font-size: 1.25rem;
-  line-height: 1;
-  cursor: pointer;
-  border-radius: 4px;
-}
-
-.error-dismiss:hover {
-  background: rgba(255, 255, 255, 0.3);
-}
 
 .error-slide-enter-active,
 .error-slide-leave-active {

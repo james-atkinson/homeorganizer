@@ -6,31 +6,14 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue';
-import { formatClock, formatLongDate, nowMs } from '../utils/householdTime.js';
-
-const formattedDate = ref('');
-const formattedTime = ref('');
+import { computed } from 'vue';
+import { useNow } from '../composables/useNow.js';
+import { formatClock, formatLongDate } from '../utils/householdTime.js';
 
 // Household time from the server, not the Pi's own timezone rules or clock.
-function updateDateTime() {
-  const now = nowMs();
-  formattedDate.value = formatLongDate(now);
-  formattedTime.value = formatClock(now);
-}
-
-let intervalId = null;
-
-onMounted(() => {
-  updateDateTime();
-  intervalId = setInterval(updateDateTime, 1000);
-});
-
-onUnmounted(() => {
-  if (intervalId) {
-    clearInterval(intervalId);
-  }
-});
+const now = useNow();
+const formattedDate = computed(() => formatLongDate(now.value));
+const formattedTime = computed(() => formatClock(now.value));
 </script>
 
 <style scoped>

@@ -10,12 +10,14 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed } from 'vue';
+import { useNow } from '../composables/useNow.js';
+import { usePolling } from '../composables/usePolling.js';
 import { fetchHeadlines } from '../services/news.js';
-import { loadConfig } from '../utils/config.js';
-import { nowMs } from '../utils/householdTime.js';
+import { DEFAULT_CLIENT_CONFIG, loadConfig } from '../utils/config.js';
 
 const headlines = ref([]);
+const now = useNow({ resolution: 'minute' });
 const currentHeadlineIndex = ref(0);
 const currentHeadline = computed(() => {
   if (headlines.value.length === 0) return null;
@@ -31,11 +33,10 @@ const sourceWithAge = computed(() => {
 
 function timeAgo(date) {
   if (!date || !(date instanceof Date) || isNaN(date.getTime())) return '';
-  const diffMs = nowMs() - date.getTime();
+  const diffMs = now.value - date.getTime();
   const diffMins = Math.floor(diffMs / (60 * 1000));
   const diffHours = Math.floor(diffMs / (60 * 60 * 1000));
   const diffDays = Math.floor(diffMs / (24 * 60 * 60 * 1000));
-  if (diffMins < 0) return 'just now';
   if (diffMins < 1) return 'just now';
   if (diffMins < 60) return diffMins === 1 ? '1 minute ago' : `${diffMins} minutes ago`;
   if (diffHours < 24) return diffHours === 1 ? '1 hour ago' : `${diffHours} hours ago`;
@@ -45,24 +46,17 @@ function timeAgo(date) {
   return '';
 }
 
-let headlineInterval = null;
-let refreshInterval = null;
-
 // On refresh, keep the ticker where it is: carry on from the headline on
 // screen if it is still in the new list, otherwise from the same position.
 async function loadHeadlines() {
-  try {
-    const shown = currentHeadline.value;
-    const fetched = await fetchHeadlines();
-    if (!fetched.length) return;
-    const sameIndex = shown
-      ? fetched.findIndex(h => h.title === shown.title && h.source === shown.source)
-      : -1;
-    headlines.value = fetched;
-    currentHeadlineIndex.value = sameIndex >= 0 ? sameIndex : currentHeadlineIndex.value % fetched.length;
-  } catch (error) {
-    console.error('Error loading headlines:', error);
-  }
+  const shown = currentHeadline.value;
+  const fetched = await fetchHeadlines();
+  if (!fetched.length) return;
+  const sameIndex = shown
+    ? fetched.findIndex(h => h.title === shown.title && h.source === shown.source)
+    : -1;
+  headlines.value = fetched;
+  currentHeadlineIndex.value = sameIndex >= 0 ? sameIndex : currentHeadlineIndex.value % fetched.length;
 }
 
 function rotateHeadline() {
@@ -71,35 +65,13 @@ function rotateHeadline() {
   }
 }
 
-async function startRotation() {
-  const config = await loadConfig();
-  const baseInterval = config.news.headlineDisplayInterval || 6000;
-  const interval = Math.round(baseInterval * 1.2);
-  
-  if (headlineInterval) {
-    clearInterval(headlineInterval);
-  }
-  
-  headlineInterval = setInterval(rotateHeadline, interval);
-}
+const intervals = loadConfig().then(config => config.news);
 
-onMounted(async () => {
-  await loadHeadlines();
-  await startRotation();
-  
-  const config = await loadConfig();
-  // The rotation timer keeps running across refreshes so each headline gets its full time.
-  refreshInterval = setInterval(loadHeadlines, config.news.refreshInterval);
-});
-
-onUnmounted(() => {
-  if (headlineInterval) {
-    clearInterval(headlineInterval);
-  }
-  if (refreshInterval) {
-    clearInterval(refreshInterval);
-  }
-});
+// The ticker keeps its own timer across refreshes so each headline gets its full time.
+usePolling(rotateHeadline, async () =>
+  Math.round(((await intervals).headlineDisplayInterval || DEFAULT_CLIENT_CONFIG.news.headlineDisplayInterval) * 1.2),
+  { immediate: false });
+usePolling(loadHeadlines, async () => (await intervals).refreshInterval);
 </script>
 
 <style scoped>

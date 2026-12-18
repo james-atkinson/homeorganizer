@@ -101,6 +101,8 @@ Chromium opens the URL in full-screen kiosk mode on login. The URL is saved in `
 
 Create or edit `config.json` at the **project root**. Never put it in `public/`: Vite serves and copies everything in that folder, so the file would be readable by anyone on your network. The server reads `config.json` and never serves it directly; the web interface receives a sanitized copy from `/api/config` (API keys and private calendar URLs are omitted). `config.json` is in `.gitignore` so secrets are not committed.
 
+Every setting is optional: anything missing or invalid falls back to the defaults in `shared/config.js`. The server picks up changes to `config.json` without a restart (except `timezone`); reload the display to apply display intervals.
+
 ### Timezone
 
 ```json
@@ -273,8 +275,7 @@ Recommended Canadian sources include CBC Canada/World/local feeds, CTV top stori
       "summer landscape",
       "autumn landscape"
     ],
-    "selectionType": "random",
-    "rotationInterval": 1800000,
+    "rotationInterval": 600000,
     "imagePoolRefreshInterval": 7200000
   }
 }
@@ -282,8 +283,8 @@ Recommended Canadian sources include CBC Canada/World/local feeds, CTV top stori
 
 - `providers`: Image providers to use. `esa` works without a key; `pexels`, `pixabay`, and `unsplash` require server-side API keys and are skipped when their key is missing.
 - `queries`: Broad image search terms. Keep these varied for a wide background mix.
-- `selectionType`: `random` shuffles the pool. `highest` is retained for compatibility but most non-Reddit sources do not provide scores.
-- `rotationInterval`: How often to rotate background image (milliseconds, default 30 minutes)
+- `enabled`: Set to `false` to show a plain gradient instead of photos.
+- `rotationInterval`: How often to change the background image (milliseconds, default 10 minutes). The pool is shuffled on the server and shown in order, so no image repeats until all have been shown.
 - `imagePoolRefreshInterval`: How often to refresh the image pool (milliseconds, default 2 hours)
 
 Image provider notes:
@@ -344,13 +345,18 @@ The backend stores recent ping and speed-test history in `data/speedtests.sqlite
 
 ```
 homeorganizer/
+├── shared/
+│   └── config.js        # Config defaults and validation, used by server and display
 ├── server/
-│   ├── index.js         # Express server and API routes
-│   └── lib/             # Calendar, news, wallpapers, household time, caching, HTTP helpers
+│   ├── index.js         # Startup: config, network monitor, listen
+│   ├── app.js           # Express app: mounts the API routes and serves dist/
+│   ├── routes/          # One router per /api endpoint group
+│   └── lib/             # Calendar, news, wallpapers, weather, network monitor, caching, HTTP helpers
 ├── src/
 │   ├── components/      # Vue components
+│   ├── composables/     # usePolling and the shared clock (useNow)
 │   ├── services/        # API service modules
-│   ├── utils/           # Utility functions
+│   ├── utils/           # Household time, config, error banner
 │   └── styles/          # Global styles
 ├── config.json          # Configuration (project root; not served; see .gitignore)
 ├── .env                 # Optional local API keys (ignored; copy from .env.example)
@@ -369,7 +375,7 @@ homeorganizer/
 
 ### Testing
 
-`pnpm test` runs every `*.test.js` file under `src/` and `server/`.
+`pnpm test` runs every `*.test.js` file under `src/`, `server/` and `shared/`.
 
 The application can also be checked locally in any modern browser:
 - Use browser fullscreen mode (F11) to simulate kiosk experience

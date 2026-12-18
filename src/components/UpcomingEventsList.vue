@@ -5,9 +5,9 @@
   >
     <h2 class="section-title">Upcoming Events</h2>
     <div v-if="loading" class="loading">Loading events...</div>
-    <div v-else-if="events.length === 0" class="no-events">No upcoming events</div>
+    <div v-else-if="visibleEvents.length === 0" class="no-events">No upcoming events</div>
     <div v-else class="events-list">
-      <div v-for="event in events" :key="event.id" class="event-item">
+      <div v-for="event in visibleEvents" :key="event.id" class="event-item">
         <div class="event-date">
           <div class="event-day">{{ dayOfMonth(event.startDay) }}</div>
           <div class="event-month">{{ formatDayKey(event.startDay, { month: 'short' }) }}</div>
@@ -26,14 +26,15 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed } from 'vue';
+import { useNow } from '../composables/useNow.js';
+import { usePolling } from '../composables/usePolling.js';
 import { getUpcomingEvents } from '../services/calendar.js';
 import {
   dayOfMonth,
   daysBetweenKeys,
   formatDayKey,
-  householdDayKey,
-  nowMs
+  householdDayKey
 } from '../utils/householdTime.js';
 
 const UPCOMING_DAYS = 15;
@@ -42,30 +43,32 @@ const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const events = ref([]);
 // Only the first load shows "Loading"; refreshes swap the list in place.
 const loading = ref(true);
+// Countdowns ("in 5 minutes") follow the clock, not just the 5-minute refresh.
+const now = useNow({ resolution: 'minute' });
+
+const visibleEvents = computed(() => events.value.filter(event => event.end.getTime() > now.value));
 
 const densityClass = computed(() => {
-  const n = events.value.length;
+  const n = visibleEvents.value.length;
   if (n >= 8) return 'packed';
   if (n >= 4) return 'dense';
   return '';
 });
 
-async function loadEvents() {
+usePolling(async () => {
   try {
     events.value = await getUpcomingEvents(UPCOMING_DAYS);
-  } catch (error) {
-    console.error('Error loading events:', error);
   } finally {
     loading.value = false;
   }
-}
+}, REFRESH_INTERVAL_MS);
 
 function timeUntil(event) {
-  const now = nowMs();
-  const diffMins = Math.floor((event.start.getTime() - now) / (60 * 1000));
-  const diffHours = Math.floor((event.start.getTime() - now) / (60 * 60 * 1000));
+  const untilMs = event.start.getTime() - now.value;
+  const diffMins = Math.floor(untilMs / (60 * 1000));
+  const diffHours = Math.floor(untilMs / (60 * 60 * 1000));
   // Household calendar days (today = 0), so "in 2 days" is right regardless of time of day.
-  const diffCalendarDays = daysBetweenKeys(householdDayKey(now), event.startDay);
+  const diffCalendarDays = daysBetweenKeys(householdDayKey(now.value), event.startDay);
 
   if (event.isAllDay) {
     if (diffCalendarDays <= 0) return diffCalendarDays === 0 ? 'Today' : 'Ongoing';
@@ -88,18 +91,6 @@ function formatTime(event) {
   return event.endLabel ? `${event.startLabel} - ${event.endLabel}` : event.startLabel;
 }
 
-let refreshInterval = null;
-
-onMounted(() => {
-  loadEvents();
-  refreshInterval = setInterval(loadEvents, REFRESH_INTERVAL_MS);
-});
-
-onUnmounted(() => {
-  if (refreshInterval) {
-    clearInterval(refreshInterval);
-  }
-});
 </script>
 
 <style scoped>

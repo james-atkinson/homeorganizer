@@ -38,7 +38,9 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch } from 'vue';
+import { useNow } from '../composables/useNow.js';
+import { usePolling } from '../composables/usePolling.js';
 import { getCalendarRange } from '../services/calendar.js';
 import {
   addDaysToKey,
@@ -55,7 +57,8 @@ const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
 // Household date ("YYYY-MM-DD"). The grid and the today highlight follow it,
 // so both move on their own at month and day rollover.
-const todayKey = ref(householdDayKey());
+const now = useNow({ resolution: 'minute' });
+const todayKey = computed(() => householdDayKey(now.value));
 const calendar = ref({ today: null, todayTheme: 'default', events: [] });
 
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -125,32 +128,13 @@ const calendarDays = computed(() => {
 });
 
 async function loadEvents() {
-  try {
-    const { start, days } = gridRange.value;
-    calendar.value = await getCalendarRange(start, days);
-  } catch (error) {
-    console.error('Error loading calendar events:', error);
-  }
+  const { start, days } = gridRange.value;
+  calendar.value = await getCalendarRange(start, days);
 }
 
-function refreshCalendar() {
-  const key = householdDayKey();
-  if (key !== todayKey.value) todayKey.value = key;
-  loadEvents();
-}
-
-let refreshInterval = null;
-
-onMounted(() => {
-  loadEvents();
-  refreshInterval = setInterval(refreshCalendar, REFRESH_INTERVAL_MS);
-});
-
-onUnmounted(() => {
-  if (refreshInterval) {
-    clearInterval(refreshInterval);
-  }
-});
+usePolling(loadEvents, REFRESH_INTERVAL_MS);
+// A new month needs a different date range right away, not at the next refresh.
+watch(() => gridRange.value.start, () => loadEvents());
 </script>
 
 <style scoped>

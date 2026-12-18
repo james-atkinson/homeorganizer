@@ -72,7 +72,8 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue';
+import { ref } from 'vue';
+import { usePolling } from '../composables/usePolling.js';
 import { loadConfig } from '../utils/config.js';
 import { fetchWeather } from '../services/weather.js';
 import { formatClock } from '../utils/householdTime.js';
@@ -107,36 +108,22 @@ function windDirection(deg) {
   return dirs[i];
 }
 
+const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+
+loadConfig().then(config => {
+  if (config.weather?.location?.city) locationDisplay.value = config.weather.location.city;
+});
+
 // Only the first load shows "Loading"; refreshes swap data in place, and a
 // failed refresh keeps the last good forecast on screen.
-async function loadWeather() {
+usePolling(async () => {
   try {
     const data = await fetchWeather();
     if (data) weather.value = data;
-  } catch (error) {
-    console.error('Error loading weather:', error);
   } finally {
     loading.value = false;
   }
-}
-
-let refreshInterval = null;
-
-onMounted(async () => {
-  try {
-    const config = await loadConfig();
-    const loc = config.weather?.location;
-    if (loc?.city) {
-      locationDisplay.value = loc.city;
-    }
-  } catch (_) {}
-  loadWeather();
-  refreshInterval = setInterval(loadWeather, 15 * 60 * 1000);
-});
-
-onUnmounted(() => {
-  if (refreshInterval) clearInterval(refreshInterval);
-});
+}, REFRESH_INTERVAL_MS);
 </script>
 
 <style scoped>
